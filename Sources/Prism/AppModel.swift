@@ -43,8 +43,15 @@ struct Notice: Identifiable {
 }
 
 struct LimitDisplay {
-    var limits: UsageLimits?
-    var error: String?
+    let limits: UsageLimits?
+    let plan: String?
+    let error: String?
+
+    init(limits: UsageLimits?, previousPlan: String? = nil, error: String? = nil) {
+        self.limits = limits
+        self.plan = limits?.plan ?? previousPlan
+        self.error = error
+    }
 }
 
 @MainActor
@@ -87,8 +94,9 @@ final class AppModel: ObservableObject {
             profiles = [primary, studio, lab].map { Profile(identity: $0) }
             for (index, profile) in profiles.enumerated() {
                 usage[profile.id] = LimitDisplay(limits: UsageLimits(
-                    fiveHours: UsageWindow(remainingPercent: [78, 33, 91][index], resetsAt: .now.addingTimeInterval(9500)),
-                    week: UsageWindow(remainingPercent: [62, 84, 47][index], resetsAt: .now.addingTimeInterval(4 * 86400))))
+                    fiveHours: UsageWindow(remainingPercent: [78, 33, 91][index], resetsAt: .now.addingTimeInterval([9500, 4200, 16400][index])),
+                    week: UsageWindow(remainingPercent: [62, 84, 47][index], resetsAt: .now.addingTimeInterval([345600, 98500, 467400][index])),
+                    plan: ["pro", "team", "free"][index]))
             }
         } else {
             let appData = fs.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -224,6 +232,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func monitorUsage() async {
+        guard !preview else { return }
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(300)) }
+            catch { return }
+            refreshUsage(force: false)
+        }
+    }
+
     private func refreshUsage(force: Bool) {
         guard let store = store, operation == nil, usageTask == nil,
               force || Date.now.timeIntervalSince(lastUsageAttempt) >= 90 else { return }
@@ -265,14 +282,15 @@ final class AppModel: ObservableObject {
 
     private func finishUsage(_ id: String, _ result: Result<UsageLimits, PrismError>) {
         switch result {
-        case .success(let limits): usage[id] = LimitDisplay(limits: limits)
+        case .success(let limits): usage[id] = LimitDisplay(limits: limits, previousPlan: usage[id]?.plan)
         case .failure(let error): usageFailed(id, error)
         }
         loadingUsage.remove(id)
     }
 
     private func usageFailed(_ id: String, _ error: PrismError) {
-        usage[id] = LimitDisplay(limits: usage[id]?.limits, error: error.localizedDescription)
+        let last = usage[id]
+        usage[id] = LimitDisplay(limits: last?.limits, previousPlan: last?.plan, error: error.localizedDescription)
     }
 
     private func message(_ error: Error) -> String {

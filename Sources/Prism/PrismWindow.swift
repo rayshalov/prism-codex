@@ -23,7 +23,7 @@ struct PrismWindow: View {
 
     var body: some View {
         let request = ThemeRequest(scheme: model.theme.scheme ?? systemScheme, reduceMotion: reduceMotion)
-        Dashboard(model: model, themeInMotion: transitioning && !reduceMotion)
+        Dashboard(model: model, themeBlurred: transitioning && !reduceMotion)
             .preferredColorScheme(displayedScheme)
             .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance)
                 .map(Self.scheme(for:)).removeDuplicates()) { scheme in
@@ -51,14 +51,14 @@ struct PrismWindow: View {
 
         do {
             if displayedScheme != request.scheme {
-                withAnimation(.easeInOut(duration: 0.18)) { transitioning = true }
-                try await Task.sleep(for: .milliseconds(195))
+                withAnimation(.easeInOut(duration: 0.14)) { transitioning = true }
+                try await Task.sleep(for: .milliseconds(150))
                 try Task.checkCancellation()
                 displayedScheme = request.scheme
-                try await Task.sleep(for: .milliseconds(34))
+                try await Task.sleep(for: .milliseconds(80))
             }
             try Task.checkCancellation()
-            withAnimation(.easeOut(duration: 0.32)) { transitioning = false }
+            withAnimation(.easeOut(duration: 0.22)) { transitioning = false }
         } catch {
             // A newer request owns the transition.
         }

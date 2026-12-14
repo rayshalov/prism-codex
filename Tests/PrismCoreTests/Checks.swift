@@ -232,10 +232,23 @@ struct Checks {
                       "incorrect windows or live auth changed")
         }
 
+        try await record("a confirmed free plan overrides the saved paid plan without quota windows") {
+            let paid = try fixture("dana", revision: "free")
+            let usage = try await runtime.usage(for: paid)
+            try check(paid.identity.plan == "plus" && usage.plan == "free" &&
+                      usage.fiveHours == nil && usage.week == nil, "downgrade not detected")
+        }
+
+        try await record("Codex plan wins over the legacy snapshot and unknown is not free") {
+            let paid = try await runtime.usage(for: fixture("dana", revision: "upgrade"))
+            let unknown = try await runtime.usage(for: fixture("dana", revision: "unknown"))
+            try check(paid.plan == "pro" && unknown.plan == nil, "incorrect subscription status")
+        }
+
         try await record("missing windows and reset timestamps remain unknown") {
             let partial = try await runtime.usage(for: fixture("dana", revision: "partial"))
             try check(partial.fiveHours?.remainingPercent == 44 && partial.fiveHours?.resetsAt == nil &&
-                      partial.week == nil, "unknown window displayed as an allowance")
+                      partial.week == nil && partial.plan == nil, "unknown window displayed as an allowance")
         }
 
         try await record("expired quota token refuses a refresh instead of touching saved sessions") {
@@ -313,6 +326,14 @@ struct Checks {
                 guard let token = accessToken else { throw CheckFailure(label: "missing access token") }
                 if token == "fixture-expired" {
                     try send(["id": id, "method": "account/chatgptAuthTokens/refresh", "params": ["reason": "unauthorized"]])
+                } else if token == "fixture-free" {
+                    try send(["id": id, "result": ["rateLimits": ["planType": "free"]]])
+                } else if token == "fixture-upgrade" || token == "fixture-unknown" {
+                    let result: [String: Any] = [
+                        "rateLimits": ["limitId": "codex_other", "planType": "free"],
+                        "rateLimitsByLimitId": ["codex": ["planType": token == "fixture-upgrade" ? "pro" : "unknown"]]
+                    ]
+                    try send(["id": id, "result": result])
                 } else if token == "fixture-partial" {
                     let limits: [String: Any] = ["primary": ["windowDurationMins": 300, "usedPercent": 56],
                                                   "secondary": ["windowDurationMins": 15, "usedPercent": 0]]

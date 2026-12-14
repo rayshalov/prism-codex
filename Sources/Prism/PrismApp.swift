@@ -10,7 +10,7 @@ struct PrismApp: App {
             PrismWindow(model: model)
                 .frame(minWidth: 790, minHeight: 555)
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
         .defaultSize(width: 915, height: 625)
         .commands {
             CommandGroup(replacing: .newItem) {}
