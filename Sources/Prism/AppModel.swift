@@ -121,6 +121,24 @@ final class AppModel: ObservableObject {
 
     func transfer(_ request: TransferRequest, password: String) {
         guard let store = store else { return }
+        if request.history {
+            perform(request.exporting ? "Читаю историю Codex…" : "Проверяю историю…", cancellable: request.exporting) {
+                let runtime = try CodexRuntime.locate()
+                let progress: @Sendable (Int, Int) async -> Void = { [weak self] number, total in
+                    await self?.historyProgress(number, total)
+                }
+                if request.exporting {
+                    let result = try await runtime.exportHistory(home: self.home, to: request.url, password: password,
+                                                                 progress: progress)
+                    self.show("Чатов — \(result.chats), проектов — \(result.projects), без текста — \(result.empty).")
+                } else {
+                    let result = try await runtime.importHistory(home: self.home, from: request.url, password: password,
+                        choose: { name, path in await TransferRequest.folder(name, path) }, progress: progress)
+                    self.show("Добавлено чатов — \(result.added), проектов — \(result.projects). Пропущено — \(result.skipped). Перезапусти Codex.")
+                }
+            }
+            return
+        }
         perform(request.exporting ? "Шифрую аккаунты…" : "Проверяю файл Prism…") {
             if request.exporting {
                 let ids = request.profiles.map(\.id)
@@ -132,6 +150,10 @@ final class AppModel: ObservableObject {
                 self.show("Добавлено — \(result.added). Уже в Prism — \(result.skipped).")
             }
         }
+    }
+
+    private func historyProgress(_ number: Int, _ total: Int) {
+        operation = "Перенос истории · чат \(number) из \(total)"
     }
 
     func saveActive() {
@@ -238,7 +260,7 @@ final class AppModel: ObservableObject {
                 try await body()
                 finished = true
             }
-            catch is CancellationError { show("Вход отменён.") }
+            catch is CancellationError { show("Операция отменена.") }
             catch { show(message(error), error: true) }
             operation = nil
             canCancel = false

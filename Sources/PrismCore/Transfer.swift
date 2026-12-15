@@ -40,30 +40,28 @@ enum Transfer {
 
     static func seal(_ sessions: [Credential], password: String) throws -> Data {
         guard (1...256).contains(sessions.count) else { throw PrismError.archiveSize }
-        var salt = [UInt8](repeating: 0, count: 16)
-        guard SecRandomCopyBytes(kSecRandomDefault, 16, &salt) == errSecSuccess else { throw PrismError.fileIO }
-        let header = magic + Data(salt)
-        let key = try derive(password, salt: Data(salt))
         let entries = try sessions.map { try JSONDecoder().decode(Entry.self, from: $0.data) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         var plain = try encoder.encode(entries)
         defer { plain.resetBytes(in: 0..<plain.count) }
         guard plain.count + headerSize + 28 <= maxBytes else { throw PrismError.archiveSize }
+        return try encrypt(plain, password: password, magic: magic)
+    }
+
+    static func encrypt(_ plain: Data, password: String, magic: Data) throws -> Data {
+        var salt = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, 16, &salt) == errSecSuccess else { throw PrismError.fileIO }
+        let header = magic + Data(salt)
+        let key = try derive(password, salt: Data(salt))
         guard let box = try AES.GCM.seal(plain, using: key, authenticating: header).combined else { throw PrismError.fileIO }
         return header + box
     }
 
     static func open(_ file: Data, password: String) throws -> [Credential] {
-        guard file.starts(with: magic), file.count > headerSize + 28, file.count <= maxBytes else {
-            throw PrismError.invalidArchive
-        }
-        let header = file.prefix(headerSize)
-        let key = try derive(password, salt: header.suffix(16))
+        var plain = try decrypt(file, password: password, magic: magic, limit: maxBytes)
+        defer { plain.resetBytes(in: 0..<plain.count) }
         do {
-            let box = try AES.GCM.SealedBox(combined: file.dropFirst(headerSize))
-            var plain = try AES.GCM.open(box, using: key, authenticating: header)
-            defer { plain.resetBytes(in: 0..<plain.count) }
             let entries = try JSONDecoder().decode([Entry].self, from: plain)
             guard (1...256).contains(entries.count) else { throw PrismError.invalidArchive }
             let encoder = JSONEncoder()
@@ -71,6 +69,18 @@ enum Transfer {
             let items = try entries.map { try Credential(encoder.encode($0)) }
             guard Set(items.map { $0.identity.id }).count == items.count else { throw PrismError.invalidArchive }
             return items
+        } catch { throw PrismError.invalidArchive }
+    }
+
+    static func decrypt(_ file: Data, password: String, magic: Data, limit: Int) throws -> Data {
+        guard file.starts(with: magic), file.count > headerSize + 28, file.count <= limit else {
+            throw PrismError.invalidArchive
+        }
+        let header = file.prefix(headerSize)
+        let key = try derive(password, salt: header.suffix(16))
+        do {
+            let box = try AES.GCM.SealedBox(combined: file.dropFirst(headerSize))
+            return try AES.GCM.open(box, using: key, authenticating: header)
         } catch { throw PrismError.invalidArchive }
     }
 }

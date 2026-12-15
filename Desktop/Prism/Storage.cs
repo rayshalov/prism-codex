@@ -111,7 +111,7 @@ internal static class Files
         catch (FileNotFoundException) { return null; }
     }
 
-    private static FileStream CreatePrivate(string path)
+    internal static FileStream CreatePrivate(string path)
     {
         if (!OperatingSystem.IsWindows())
             return new FileStream(path, new FileStreamOptions

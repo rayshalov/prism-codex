@@ -9,3 +9,4 @@ Desktop/**/bin/
 Desktop/**/obj/
 
 *.prism
+*.prismhistory

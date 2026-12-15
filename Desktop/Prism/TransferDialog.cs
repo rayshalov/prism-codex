@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using System.Text;
 
 namespace Prism;
@@ -12,6 +13,19 @@ internal sealed partial class Dashboard
     private Control TransferButtons()
     {
         var tools = Stack(8, true);
+        var history = ActionButton("История  ▾", () => { });
+        var menu = new MenuFlyout();
+        foreach (var export in new[] { true, false })
+        {
+            var item = new MenuItem { Header = export ? "Экспорт чатов и проектов…" : "Импорт чатов и проектов…" };
+            item.Click += (_, _) => ChooseTransfer(export, true);
+            menu.Items.Add(item);
+        }
+        history.Flyout = menu;
+        history.Height = 27;
+        history.FontSize = 12;
+        history.IsEnabled = !preview && operation == null;
+        tools.Children.Add(history);
         foreach (var exporting in new[] { false, true })
         {
             var button = ActionButton(exporting ? "↑  Экспорт" : "↓  Импорт", () => ChooseTransfer(exporting));
@@ -26,21 +40,22 @@ internal sealed partial class Dashboard
         return tools;
     }
 
-    private async void ChooseTransfer(bool exporting)
+    private async void ChooseTransfer(bool exporting, bool history = false)
     {
         if (preview || operation != null) return;
         timer.Stop();
         try
         {
-            var type = new FilePickerFileType("Prism") { Patterns = ["*.prism"] };
+            var ext = history ? "prismhistory" : "prism";
+            var type = new FilePickerFileType(history ? "История Codex" : "Prism") { Patterns = ["*." + ext] };
             IStorageFile? selected;
             if (exporting)
             {
                 selected = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
                 {
-                    Title = "Экспорт аккаунтов",
-                    SuggestedFileName = "Prism-accounts.prism",
-                    DefaultExtension = "prism",
+                    Title = history ? "Экспорт чатов и проектов" : "Экспорт аккаунтов",
+                    SuggestedFileName = history ? "Codex.prismhistory" : "Prism-accounts.prism",
+                    DefaultExtension = ext,
                     FileTypeChoices = [type],
                     ShowOverwritePrompt = true
                 });
@@ -49,7 +64,7 @@ internal sealed partial class Dashboard
             {
                 var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
                 {
-                    Title = "Импорт аккаунтов",
+                    Title = history ? "Импорт чатов и проектов" : "Импорт аккаунтов",
                     FileTypeFilter = [type],
                     AllowMultiple = false
                 });
@@ -58,11 +73,16 @@ internal sealed partial class Dashboard
             if (selected == null) return;
             using var file = selected;
             var path = file.TryGetLocalPath();
-            if (path == null || !string.Equals(Path.GetExtension(path), ".prism", StringComparison.OrdinalIgnoreCase))
-                throw new PrismException("Выберите локальный файл с расширением .prism.");
+            if (path == null || !string.Equals(Path.GetExtension(path), "." + ext, StringComparison.OrdinalIgnoreCase))
+                throw new PrismException($"Выберите локальный файл с расширением .{ext}.");
             var ids = profiles.Select(p => p.Id).ToArray();
-            var password = await PasswordDialog(exporting, file.Name, ids.Length);
+            var password = await PasswordDialog(exporting, file.Name, ids.Length, history);
             if (password == null) return;
+            if (history)
+            {
+                await HistoryTransfer(exporting, path, password);
+                return;
+            }
             string result = "";
             Run(exporting ? "Шифрую аккаунты…" : "Проверяю файл Prism…", token =>
             {
@@ -88,7 +108,52 @@ internal sealed partial class Dashboard
         finally { if (IsVisible) timer.Start(); }
     }
 
-    private async Task<string?> PasswordDialog(bool exporting, string filename, int count)
+    private async Task<string?> ChooseFolder(string name, string source)
+    {
+        var picked = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = string.IsNullOrEmpty(source) ? "Рабочая папка для чатов без проекта" :
+                $"Папка проекта «{name}» · исходная папка {source}",
+            AllowMultiple = false
+        });
+        using var folder = picked.FirstOrDefault();
+        return folder?.TryGetLocalPath();
+    }
+
+    private async Task HistoryTransfer(bool exporting, string path, string password)
+    {
+        using var cts = new CancellationTokenSource();
+        operation = cts;
+        switching = !exporting;
+        exportingHistory = exporting;
+        message = exporting ? "Читаю историю Codex…" : "Проверяю историю…";
+        RenderPage();
+        try
+        {
+            void Progress(int n, int total) => Dispatcher.UIThread.Post(() =>
+            {
+                if (operation != cts) return;
+                message = $"Перенос истории · чат {n} из {total}";
+                if (n == 1 || n == total || n % 5 == 0) RenderPage();
+            });
+            async Task<string?> Folder(string name, string source) =>
+                await Dispatcher.UIThread.InvokeAsync(() => ChooseFolder(name, source));
+            message = await Task.Run(() => exporting
+                ? runtime.ExportHistory(path, password, Progress, cts.Token)
+                : runtime.ImportHistory(path, password, Folder, Progress, cts.Token));
+        }
+        catch (OperationCanceledException) { message = "Перенос отменён."; }
+        catch (PrismException ex) { message = ex.Message; }
+        catch (Exception) { message = "Не удалось перенести историю. Проверьте доступ к файлу и версию Codex."; }
+        finally
+        {
+            operation = null;
+            switching = exportingHistory = false;
+            if (IsVisible) RenderPage();
+        }
+    }
+
+    private async Task<string?> PasswordDialog(bool exporting, string filename, int count, bool history = false)
     {
         var dialog = new Window
         {
@@ -101,11 +166,16 @@ internal sealed partial class Dashboard
         };
         var body = Stack(13);
         body.Margin = new Thickness(24);
-        body.Children.Add(Text(exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов", 21, true));
+        var title = history ? (exporting ? "Экспорт чатов и проектов" : "Импорт чатов и проектов") :
+            (exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов");
+        body.Children.Add(Text(title, 21, true));
         body.Children.Add(Text(filename, 12, false, Muted));
         var info = Text(exporting
             ? $"Сохранённых аккаунтов в файле — {count}. Файл и пароль дают доступ к ним. Храните их отдельно."
             : "Открывайте только свой файл Prism. Существующие аккаунты и текущий вход останутся без изменений.", 13, false, Muted);
+        if (history) info.Text = exporting
+            ? "Текст локальных чатов, включая архив, проекты и пути к папкам. Файлы, вложения и вывод инструментов не копируются."
+            : "Открывайте только свою историю. Выберите местные папки для проектов. Существующие чаты останутся без изменений.";
         info.TextWrapping = TextWrapping.Wrap;
         body.Children.Add(info);
         TextBox Input(string label) => new()

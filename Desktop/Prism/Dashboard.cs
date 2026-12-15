@@ -26,7 +26,7 @@ internal sealed partial class Dashboard : Window
     private bool pendingRefresh;
     private CancellationTokenSource? operation;
     private string message = "";
-    private bool login, closeAfterLogin;
+    private bool login, closeAfterLogin, exportingHistory;
 
     internal Dashboard(bool preview)
     {
@@ -209,10 +209,10 @@ internal sealed partial class Dashboard : Window
         var status = Text(message, 12, false, Muted);
         ToolTip.SetTip(status, message);
         var cancel = ActionButton("Отменить", () => operation?.Cancel());
-        cancel.IsVisible = login;
+        cancel.IsVisible = login || exportingHistory;
         cancel.Height = 28;
         var source = Text(runtime.Source ?? "", 11, false, Muted);
-        source.IsVisible = !login;
+        source.IsVisible = !cancel.IsVisible;
         Add(4, Row("*,Auto,Auto", status, cancel, source));
         Background = Paper;
         var previous = page;

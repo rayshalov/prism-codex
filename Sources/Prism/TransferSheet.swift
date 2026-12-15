@@ -8,15 +8,42 @@ struct TransferRequest: Identifiable {
     let url: URL
     let exporting: Bool
     let profiles: [Profile]
+    let history: Bool
 
-    @MainActor static func choose(exporting: Bool, profiles: [Profile]) -> Self? {
+    var title: String {
+        if history { return exporting ? "Экспорт чатов и проектов" : "Импорт чатов и проектов" }
+        return exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов"
+    }
+    var explanation: String {
+        if history {
+            return exporting
+                ? "Текст локальных чатов, включая архив, проекты и пути к папкам. Файлы, вложения и вывод инструментов не копируются."
+                : "Открывай только свою историю. Выбери папки проектов на этом Mac. Существующие чаты останутся без изменений."
+        }
+        return exporting
+            ? "Сохранённых аккаунтов в файле — \(profiles.count). Файл и пароль дают доступ к ним. Храни их отдельно."
+            : "Открывай только свой файл Prism. Существующие аккаунты и текущий вход останутся без изменений."
+    }
+
+    @MainActor static func folder(_ name: String, _ path: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Выбрать папку"
+        panel.message = path.isEmpty ? "Выбери рабочую папку для чатов без проекта" :
+            "Проект «\(name)» — выбери папку на этом Mac.\nИсходная папка — \(path)"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    @MainActor static func choose(exporting: Bool, profiles: [Profile], history: Bool = false) -> Self? {
         let panel: NSSavePanel = exporting ? NSSavePanel() : NSOpenPanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "prism") ?? .data]
-        panel.title = exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов"
+        panel.allowedContentTypes = [UTType(filenameExtension: history ? "prismhistory" : "prism") ?? .data]
+        panel.title = history ? "Чаты и проекты" : (exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов")
         panel.prompt = exporting ? "Продолжить" : "Открыть"
-        if exporting { panel.nameFieldStringValue = "Prism-accounts.prism" }
+        if exporting { panel.nameFieldStringValue = history ? "Codex.prismhistory" : "Prism-accounts.prism" }
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return Self(url: url, exporting: exporting, profiles: profiles)
+        return Self(url: url, exporting: exporting, profiles: profiles, history: history)
     }
 }
 
@@ -38,12 +65,10 @@ struct TransferSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
-            Label(exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов", systemImage: "lock.shield")
+            Label(request.title, systemImage: "lock.shield")
                 .font(.system(size: 20, weight: .semibold))
             Text(request.url.lastPathComponent).lineLimit(1).truncationMode(.middle).font(.system(size: 12, design: .monospaced))
-            Text(exporting
-                 ? "Сохранённых аккаунтов в файле — \(request.profiles.count). Файл и пароль дают доступ к ним. Храни их отдельно."
-                 : "Открывай только свой файл Prism. Существующие аккаунты и текущий вход останутся без изменений.")
+            Text(request.explanation)
                 .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 9) {
                 SecureField(exporting ? "Новый пароль, минимум 12 символов" : "Пароль файла", text: $password)

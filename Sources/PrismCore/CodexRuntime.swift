@@ -83,11 +83,11 @@ public struct CodexRuntime: Sendable {
         return directory
     }
 
-    private func connected<T>(home: URL, mode: SessionMode = .configured,
+    func connected<T>(home: URL, mode: SessionMode = .configured,
                               _ work: (Session) async throws -> T) async throws -> T {
         let session = try Session(executable: executable, home: home, mode: mode)
         do {
-            try await session.initialize(experimental: mode == .usage)
+            try await session.initialize(experimental: mode == .usage || mode == .history)
             let result = try await work(session)
             await session.stop()
             return result
@@ -104,28 +104,30 @@ public struct CodexRuntime: Sendable {
     }
 }
 
-private enum SessionMode {
-    case configured, browser, usage
+enum SessionMode {
+    case configured, browser, usage, history
 
     var arguments: [String] {
         switch self {
-        case .configured: return []
+        case .configured, .history: return []
         case .browser: return ["-c", "cli_auth_credentials_store=\"file\""]
         case .usage: return ["-c", "cli_auth_credentials_store=\"ephemeral\""]
         }
     }
 }
 
-private final class Session {
+final class Session {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
     private var buffered = Data()
     private var pending: [[String: Any]] = []
     private var nextID = 0
+    private let history: Bool
 
     init(executable: URL, home: URL, mode: SessionMode) throws {
         try Task.checkCancellation()
+        history = mode == .history
         var environment = ProcessInfo.processInfo.environment
         for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN",
                     "OPENAI_BASE_URL", "OPENAI_CHATGPT_TOKEN"] {
@@ -150,7 +152,7 @@ private final class Session {
 
     func initialize(experimental: Bool) async throws {
         _ = try await request("initialize", [
-            "clientInfo": ["name": "prism_switch", "version": "1.7.0"],
+            "clientInfo": ["name": "prism_switch", "version": "1.8.0"],
             "capabilities": ["experimentalApi": experimental]
         ])
         try send(["method": "initialized"])
@@ -160,7 +162,7 @@ private final class Session {
         nextID += 1
         let id = nextID
         try send(["id": id, "method": method, "params": params])
-        let envelope = try await receive(timeout: 12) { $0["method"] == nil && ($0["id"] as? Int) == id }
+        let envelope = try await receive(timeout: history ? 90 : 12) { $0["method"] == nil && ($0["id"] as? Int) == id }
         guard let result = envelope["result"] as? [String: Any] else { throw PrismError.runtimeFailed }
         return result
     }
@@ -199,10 +201,12 @@ private final class Session {
         if let index = pending.firstIndex(where: matching) { return pending.remove(at: index) }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let fd = output.fileHandleForReading.fileDescriptor
-        var chunk = [UInt8](repeating: 0, count: 8192)
+        var chunk = [UInt8](repeating: 0, count: history ? 65536 : 8192)
+        var scanned = 0
         while ProcessInfo.processInfo.systemUptime < deadline {
             try Task.checkCancellation()
-            while let newline = buffered.firstIndex(of: 10) {
+            while let newline = buffered.dropFirst(scanned).firstIndex(of: 10) {
+                scanned = 0
                 let line = Data(buffered[..<newline])
                 buffered.removeSubrange(...newline)
                 guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
@@ -212,16 +216,17 @@ private final class Session {
                     throw PrismError.usageReauthentication
                 }
                 if matching(object) { return object }
-                if pending.count < 64 { pending.append(object) }
+                if !history && pending.count < 64 { pending.append(object) }
             }
+            scanned = buffered.count
             let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if count > 0 {
                 buffered.append(contentsOf: chunk.prefix(count))
-                guard buffered.count < 2_000_000 else { throw PrismError.runtimeFailed }
+                guard buffered.count < (history ? 32 * 1024 * 1024 : 2_000_000) else { throw PrismError.runtimeFailed }
             } else if count == 0 {
                 throw PrismError.runtimeFailed
             } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
-                try await Task.sleep(nanoseconds: 35_000_000)
+                try await Task.sleep(nanoseconds: history ? 5_000_000 : 35_000_000)
             } else {
                 throw PrismError.runtimeFailed
             }

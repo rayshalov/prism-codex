@@ -28,13 +28,18 @@ internal static class Transfer
     {
         if (sessions.Length is < 1 or > 256) throw new PrismException("Можно перенести от 1 до 256 аккаунтов.");
         var plain = JsonSerializer.SerializeToUtf8Bytes(sessions.Select(s => JsonSerializer.Deserialize<Entry>(s.Data)));
+        return Encrypt(plain, password, Magic, MaxBytes);
+    }
+
+    internal static byte[] Encrypt(byte[] plain, string password, ReadOnlySpan<byte> magic, int limit)
+    {
         try
         {
-            if (plain.Length + Start + Tag > MaxBytes) throw new PrismException("Размер файла превышает 8 МБ.");
+            if (plain.Length + Start + Tag > limit) throw new PrismException("Превышен размер файла.");
             var file = new byte[Start + plain.Length + Tag];
-            Magic.CopyTo(file);
-            RandomNumberGenerator.Fill(file.AsSpan(Magic.Length, 16 + 12));
-            var key = Key(password, file.AsSpan(Magic.Length, 16));
+            magic.CopyTo(file);
+            RandomNumberGenerator.Fill(file.AsSpan(magic.Length, 16 + 12));
+            var key = Key(password, file.AsSpan(magic.Length, 16));
             try
             {
                 using var aes = new AesGcm(key, Tag);
@@ -49,27 +54,37 @@ internal static class Transfer
 
     internal static Session[] Open(byte[] file, string password)
     {
-        if (file.Length <= Start + Tag || file.Length > MaxBytes || !file.AsSpan().StartsWith(Magic))
-            throw new PrismException(Invalid);
-        var key = Key(password, file.AsSpan(Magic.Length, 16));
-        var plain = new byte[file.Length - Start - Tag];
+        var plain = Decrypt(file, password, Magic, MaxBytes);
         try
         {
-            using var aes = new AesGcm(key, Tag);
-            aes.Decrypt(file.AsSpan(Header, 12), file.AsSpan(Start, plain.Length),
-                file.AsSpan(file.Length - Tag), plain, file.AsSpan(0, Header));
             var entries = JsonSerializer.Deserialize<Entry[]>(plain);
             if (entries is not { Length: > 0 and <= 256 }) throw new PrismException(Invalid);
             var sessions = entries.Select(e => Session.Parse(JsonSerializer.SerializeToUtf8Bytes(e, Options))).ToArray();
             if (sessions.DistinctBy(s => s.Profile.Id).Count() != sessions.Length) throw new PrismException(Invalid);
             return sessions;
         }
-        catch (Exception ex) when (ex is CryptographicException or JsonException or PrismException)
-        { throw new PrismException(Invalid); }
-        finally
+        catch (Exception ex) when (ex is JsonException or PrismException) { throw new PrismException(Invalid); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    internal static byte[] Decrypt(byte[] file, string password, ReadOnlySpan<byte> magic, int limit)
+    {
+        if (file.Length <= Start + Tag || file.Length > limit || !file.AsSpan().StartsWith(magic))
+            throw new PrismException(Invalid);
+        var key = Key(password, file.AsSpan(magic.Length, 16));
+        var plain = new byte[file.Length - Start - Tag];
+        try
         {
-            CryptographicOperations.ZeroMemory(key);
-            CryptographicOperations.ZeroMemory(plain);
+            using var aes = new AesGcm(key, Tag);
+            aes.Decrypt(file.AsSpan(Header, 12), file.AsSpan(Start, plain.Length),
+                file.AsSpan(file.Length - Tag), plain, file.AsSpan(0, Header));
+            return plain;
         }
+        catch (CryptographicException)
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw new PrismException(Invalid);
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
     }
 }

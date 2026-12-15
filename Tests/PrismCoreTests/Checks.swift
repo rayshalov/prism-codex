@@ -52,6 +52,10 @@ struct Checks {
             return
         }
         do {
+            if CommandLine.arguments.count == 4 && ["--history-export","--history-import"].contains(CommandLine.arguments[1]) {
+                try await HistoryCheck.run()
+                return
+            }
             try await tests()
         } catch let failure as CheckFailure {
             print("FAIL \(failure.label)")

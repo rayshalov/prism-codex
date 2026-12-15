@@ -6,6 +6,19 @@ using System.Text.Json.Nodes;
 
 if (args.Contains("app-server")) { Server(); return; }
 
+if (args is ["--history-export" or "--history-import", var testHome, var archivePath])
+{
+    var parent = Path.GetDirectoryName(testHome)!;
+    if (!File.Exists(Path.Combine(parent, ".prism-history-test")) || File.Exists(Path.Combine(testHome, "auth.json")))
+        throw new Exception("Isolated test home required");
+    var runtime = new Codex(testHome);
+    const string historyPass = "Test Unicode перенос 🔒";
+    Console.WriteLine(args[0] == "--history-export"
+        ? await runtime.ExportHistory(archivePath, historyPass, (_, _) => { }, default)
+        : await runtime.ImportHistory(archivePath, historyPass, (_, _) => Task.FromResult<string?>(Path.Combine(parent, "destination")), (_, _) => { }, default));
+    return;
+}
+
 static void Check(bool success, string name)
 {
     if (!success) throw new Exception(name);

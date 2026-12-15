@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 
 namespace Prism;
 
-internal sealed class Codex(string home, Func<IEnumerable<CodexBinary>>? locate = null)
+internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>? locate = null)
 {
     private volatile string? source;
     internal string? Source => source;
@@ -125,6 +125,7 @@ internal sealed class Rpc : IDisposable
 {
     private readonly Process process;
     private readonly CancellationToken token;
+    internal bool History { get; set; }
     private int sequence;
     private JsonNode? loginComplete;
     internal string Directory { get; }
@@ -165,7 +166,7 @@ internal sealed class Rpc : IDisposable
     {
         await Request("initialize", new
         {
-            clientInfo = new { name = "prism_switch", version = "1.7.0" },
+            clientInfo = new { name = "prism_switch", version = "1.8.0" },
             capabilities = new { experimentalApi = experimental }
         });
         await Send(new { method = "initialized" });
@@ -185,12 +186,12 @@ internal sealed class Rpc : IDisposable
     private async Task<JsonNode> Receive(int? id)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(id == null ? 600 : 20));
+        deadline.CancelAfter(TimeSpan.FromSeconds(id == null ? 600 : History ? 90 : 20));
         try
         {
             while (await process.StandardOutput.ReadLineAsync(deadline.Token) is string line)
             {
-                if (line.Length > 2_000_000) break;
+                if (line.Length > (History ? 32 * 1024 * 1024 : 2_000_000)) break;
                 if (JsonNode.Parse(line) is not JsonObject node) continue;
                 var method = node["method"].Text();
                 if (method == "account/chatgptAuthTokens/refresh")

@@ -85,6 +85,19 @@ struct Dashboard: View {
                     Text(String(model.profiles.count))
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                     Spacer()
+                    Menu {
+                        Button("Экспорт чатов и проектов…") {
+                            transfer = TransferRequest.choose(exporting: true, profiles: [], history: true)
+                        }
+                        Button("Импорт чатов и проектов…") {
+                            transfer = TransferRequest.choose(exporting: false, profiles: [], history: true)
+                        }
+                    } label: {
+                        Label("История", systemImage: "bubble.left.and.bubble.right")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .fixedSize().disabled(model.preview || model.operation != nil)
+                    .help("Перенос чатов и проектов Codex")
                     transferButton(exporting: false)
                     transferButton(exporting: true)
                     Divider().frame(height: 13).padding(.horizontal, 4)
