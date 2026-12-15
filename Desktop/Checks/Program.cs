@@ -80,6 +80,19 @@ static Session Fixture(string name, string revision = "old")
     }));
 }
 
+var workspace = new TemporaryWorkspace();
+var pack = Directory.CreateDirectory(Path.Combine(workspace.Path, ".tmp", ".git", "objects", "pack"));
+foreach (var extension in new[] { "idx", "pack", "rev" })
+{
+    var file = Path.Combine(pack.FullName, "test." + extension);
+    File.WriteAllText(file, "fixture");
+    File.SetAttributes(file, FileAttributes.ReadOnly);
+}
+workspace.Dispose();
+Check(!Directory.Exists(workspace.Path), "temporary workspace removes read-only Git packs");
+workspace.Dispose();
+Check(!Directory.Exists(workspace.Path), "cleanup tolerates a missing workspace");
+
 var root = Directory.CreateTempSubdirectory("prism-check-").FullName;
 try
 {

@@ -35,23 +35,17 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
 
     private async Task<T> Run<T>(string? mode, Func<Rpc, Task<T>> action, CancellationToken token, bool requireFile = true)
     {
-        var directory = mode == null ? home : Directory.CreateTempSubdirectory("Prism-").FullName;
-        try
+        using var workspace = mode == null ? null : new TemporaryWorkspace();
+        var directory = workspace?.Path ?? home;
+        using var rpc = Start(directory, mode, token);
+        await rpc.Initialize(mode == "ephemeral");
+        if (mode == null && requireFile)
         {
-            using var rpc = Start(directory, mode, token);
-            await rpc.Initialize(mode == "ephemeral");
-            if (mode == null && requireFile)
-            {
-                var config = await rpc.Request("config/read", new { includeLayers = false });
-                if (config["config"]?["cli_auth_credentials_store"].Text() != "file")
-                    throw new PrismException("Для переключения нужен файловый режим Codex (file). Настройки не изменены.");
-            }
-            return await action(rpc);
+            var config = await rpc.Request("config/read", new { includeLayers = false });
+            if (config["config"]?["cli_auth_credentials_store"].Text() != "file")
+                throw new PrismException("Для переключения нужен файловый режим Codex (file). Настройки не изменены.");
         }
-        finally
-        {
-            if (mode != null) Directory.Delete(directory, true);
-        }
+        return await action(rpc);
     }
 
     internal Task Check() => Run(null, _ => Task.FromResult(true), default);

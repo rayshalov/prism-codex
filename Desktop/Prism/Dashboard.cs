@@ -88,6 +88,8 @@ internal sealed partial class Dashboard : Window
         if (before == ActualThemeVariant) RenderPage();
     }
 
+    private bool CanSaveCurrent => !readOnly && active != null && profiles.All(p => p.Id != active.Id);
+
     private Control Header()
     {
         var brand = Stack(10, true);
@@ -103,6 +105,16 @@ internal sealed partial class Dashboard : Window
         refresh.IsEnabled = operation == null;
         ToolTip.SetTip(refresh, "Обновить аккаунты, тарифы и лимиты");
         tools.Children.Add(refresh);
+        var save = ActionButton("Сохранить вход", () => Run("Сохраняю вход…", async _ =>
+        {
+            await runtime.Check();
+            store.Import();
+        }));
+        save.IsVisible = CanSaveCurrent;
+        save.IsEnabled = operation == null;
+        save.Height = 35;
+        save.Width = 142;
+        tools.Children.Add(save);
         var add = ActionButton("Добавить", () => Run("Вход в браузере…", async token =>
         {
             await runtime.Check();
@@ -134,15 +146,7 @@ internal sealed partial class Dashboard : Window
     {
         var panel = Stack(19); panel.Margin = new Thickness(4, 0);
         var left = active != null ? Identity(active, true) : Text(unsupported ? "Другой режим входа Codex" : "Вход не обнаружен", 20, true);
-        var save = ActionButton("Сохранить вход", () => Run("Сохраняю вход…", async _ =>
-        {
-            await runtime.Check();
-            store.Import();
-        }));
-        save.IsVisible = !readOnly && active != null && profiles.All(p => p.Id != active.Id);
-        save.IsEnabled = operation == null;
-        save.Margin = new Thickness(16, 0, 20, 0);
-        panel.Children.Add(Row("*,Auto,Auto", left, save, new PrismMark(Dark)));
+        panel.Children.Add(Row("*,Auto", left, new PrismMark(Dark)));
         if (active != null) panel.Children.Add(Meters(active, true));
         return panel;
     }
@@ -260,6 +264,7 @@ internal sealed partial class Dashboard : Window
         Background = ActualTransparencyLevel == WindowTransparencyLevel.None ? Paper : Brushes.Transparent;
         var layer = new Grid { Children = { new Horizon(Dark) { IsHitTestVisible = false }, grid } };
         if (Content == null) Content = new Grid { Children = { pages, ThemePicker() } };
+        ThemePicker().Margin = new Thickness(0, 12, CanSaveCurrent ? 345 : 193, 0);
         updateSelector?.Invoke();
         fade?.Stop();
         double start = 0;
