@@ -35,7 +35,7 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
 
     private async Task<T> Run<T>(string? mode, Func<Rpc, Task<T>> action, CancellationToken token, bool requireFile = true)
     {
-        using var workspace = mode == null ? null : new TemporaryWorkspace();
+        using var workspace = mode == null ? null : new TemporaryWorkspace(deferCleanup: mode == "ephemeral");
         var directory = workspace?.Path ?? home;
         using var rpc = Start(directory, mode, token);
         await rpc.Initialize(mode == "ephemeral");

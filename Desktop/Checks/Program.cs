@@ -80,6 +80,24 @@ static Session Fixture(string name, string revision = "old")
     }));
 }
 
+if (OperatingSystem.IsWindows())
+{
+    var busy = new TemporaryWorkspace(deferCleanup: true);
+    var git = Directory.CreateDirectory(Path.Combine(busy.Path, ".tmp", "plugins-clone-test", ".git"));
+    using (var locked = File.Create(Path.Combine(git.FullName, "FETCH_HEAD")))
+    {
+        int ReadValue()
+        {
+            using var owned = busy;
+            return 42;
+        }
+        Check(ReadValue() == 42 && Directory.Exists(busy.Path), "locked plugin file does not discard query result");
+        await Task.Delay(550);
+    }
+    await busy.Cleanup.WaitAsync(TimeSpan.FromSeconds(6));
+    Check(!Directory.Exists(busy.Path), "deferred cleanup completes when Git releases file");
+}
+
 var workspace = new TemporaryWorkspace();
 var pack = Directory.CreateDirectory(Path.Combine(workspace.Path, ".tmp", ".git", "objects", "pack"));
 foreach (var extension in new[] { "idx", "pack", "rev" })
@@ -96,6 +114,25 @@ Check(!Directory.Exists(workspace.Path), "cleanup tolerates a missing workspace"
 var root = Directory.CreateTempSubdirectory("prism-check-").FullName;
 try
 {
+    var cacheDir = Path.Combine(root, "display-cache");
+    var cache = new LimitCache(cacheDir);
+    var stamp = DateTimeOffset.UtcNow;
+    var sample = new Usage(new(45, stamp.AddHours(2)), new(70, stamp.AddDays(4)), "plus");
+    Check(!cache.Update("one", sample, null, stamp).Stale, "fresh limits");
+    cache.Save(["one"]);
+    cache = new LimitCache(cacheDir);
+    cache.Load();
+    var cached = cache.Update("one", null, null, stamp.AddMinutes(2));
+    Check(cached.Stale && cached.Hours?.Remaining == 45 && cached.Week?.CachedAt == stamp, "cached after restart");
+    Check(cache.Update("two", null, null, stamp).Week == null, "separate cache by profile");
+    var partial = cache.Update("one", new Usage(new(33, stamp.AddHours(2)), null, "plus"), null, stamp.AddMinutes(3));
+    Check(partial.Hours?.Remaining == 33 && partial.Hours.CachedAt == null && partial.Week?.CachedAt == stamp, "partial limit update");
+    var expired = cache.Update("one", null, null, stamp.AddHours(2));
+    Check(expired.Hours == null && expired.Week?.Remaining == 70, "reset removes only expired window");
+    cache.Save([]);
+    cache = new LimitCache(cacheDir);
+    cache.Load();
+    Check(cache.Update("one", null, null, stamp.AddHours(3)).Week == null, "removed profile cache cleared");
     var home = Path.Combine(root, "home");
     var auth = Path.Combine(home, "auth.json");
     var storage = Path.Combine(root, "store");

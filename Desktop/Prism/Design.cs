@@ -108,9 +108,11 @@ internal sealed partial class Dashboard
     private readonly Dictionary<(string, bool, bool), double> meterValues = [];
     private Control Meter(string id, string name, Limit? quota, bool large, bool weekly)
     {
+        if (quota?.Reset <= DateTimeOffset.UtcNow) quota = null;
         var color = quota?.Remaining <= 15 ? Paint(Dark ? "#FF8870" : "#9F3821") :
             weekly ? Paint(Dark ? "#B3BAB8" : "#424D4A") : Ink;
         var amount = quota == null ? "—" : quota.Remaining is > 0 and < 1 ? "<1%" : $"{Math.Floor(quota.Remaining)}%";
+        if (quota?.CachedAt != null) amount = "≈ " + amount;
         var size = large ? 13 : 11;
         var stack = Stack(large ? 7 : 5);
         stack.Children.Add(Row("*,Auto", Text(name, size, true, Muted), Text(amount, size, true, color)));
@@ -132,6 +134,8 @@ internal sealed partial class Dashboard
         }
         meterValues[key] = fraction;
         stack.Children.Add(bar);
+        if (quota?.CachedAt is DateTimeOffset time)
+            ToolTip.SetTip(stack, $"Последнее обновление {time.ToLocalTime():dd.MM HH:mm}");
         var reset = quota?.Reset?.ToLocalTime().ToString("dd MMM, HH:mm", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"));
         stack.Children.Add(Text(quota == null ? "Нет данных" : (large ? "Сброс " : "↻  ") + (reset ?? "—"), large ? 12 : 11, false, Muted));
         return stack;
@@ -145,7 +149,7 @@ internal sealed partial class Dashboard
         if (usage?.Stale == true)
         {
             bars.Opacity = 0.65;
-            ToolTip.SetTip(bars, "Не удалось обновить лимиты. Проверьте вход в этот аккаунт.");
+            ToolTip.SetTip(bars, limitIssues.GetValueOrDefault(profile.Id, "") + " ≈ — сохранённые данные. Прочерк — нет актуальных данных.");
         }
         return bars;
     }

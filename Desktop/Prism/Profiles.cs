@@ -59,7 +59,7 @@ internal sealed class Session
     }
 }
 
-internal record Limit(double Remaining, DateTimeOffset? Reset);
+internal record Limit(double Remaining, DateTimeOffset? Reset, DateTimeOffset? CachedAt = null);
 internal record Usage(Limit? Hours, Limit? Week, string? Plan, bool Stale = false)
 {
     internal static Usage Parse(JsonNode result)

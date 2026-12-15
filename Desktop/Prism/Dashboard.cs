@@ -16,6 +16,8 @@ internal sealed partial class Dashboard : Window
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMinutes(5) };
     private readonly bool preview;
     private readonly Dictionary<string, Usage> limits = [];
+    private readonly Dictionary<string, string> limitIssues = [];
+    private readonly LimitCache limitCache = new(Paths.Root);
     private ScrollViewer? scroll;
     private Grid? page;
     private DispatcherTimer? fade;
@@ -53,13 +55,32 @@ internal sealed partial class Dashboard : Window
             limits["lab"] = new(new(91, now.AddHours(4)), new(47, now.AddDays(6)), "free");
         }
         ActualThemeVariantChanged += (_, _) => RenderPage(changeTheme: true);
-        Opened += (_, _) => { RenderPage(); if (!preview) { Refresh(); timer.Start(); } Motion.Entrance(this); };
+        Opened += (_, _) => { RenderPage(); if (!preview) { limitCache.Load(); Refresh(); timer.Start(); } Motion.Entrance(this); };
         Activated += (_, _) =>
         {
             if (preview || !timer.IsEnabled || lastAuth == null || store.AuthModified == lastAuth) return;
             if (operation == null) Refresh();
             else pendingRefresh = true;
         };
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+        expiry.Tick += (_, _) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            bool changed = false;
+            foreach (var (id, value) in limits.ToArray())
+            {
+                var hours = value.Hours?.Reset <= now ? null : value.Hours;
+                var week = value.Week?.Reset <= now ? null : value.Week;
+                if (hours == value.Hours && week == value.Week) continue;
+                limits[id] = value with { Hours = hours, Week = week };
+                changed = true;
+            }
+            if (!changed) return;
+            if (IsActive && operation == null) Refresh();
+            else RenderPage();
+        };
+        if (!preview) expiry.Start();
+        Closed += (_, _) => expiry.Stop();
         timer.Tick += (_, _) => { if (IsActive && operation == null) Refresh(); };
         Closing += (_, e) =>
         {
@@ -405,8 +426,11 @@ internal sealed partial class Dashboard : Window
             profiles = state.Profiles.Select(s => s.Profile).ToList();
             var sessions = state.Profiles.Prepend(state.Active).OfType<Session>().DistinctBy(s => s.Profile.Id).ToArray();
             foreach (var id in limits.Keys.Except(sessions.Select(s => s.Profile.Id)).ToArray()) limits.Remove(id);
+            foreach (var id in sessions.Select(s => s.Profile.Id))
+                if (!limits.ContainsKey(id)) limits[id] = limitCache.Update(id, null, null, DateTimeOffset.UtcNow);
             message = "Обновляю лимиты…";
             RenderPage();
+            limitIssues.Clear();
             var failures = 0;
             string? warning = null;
             if (active == null && !unsupported)
@@ -436,22 +460,38 @@ internal sealed partial class Dashboard : Window
                     try
                     {
                         var usage = await Task.Run(() => runtime.Limits(session, cts.Token));
-                        limits[id] = usage with { Plan = usage.Plan ?? last?.Plan };
+                        limits[id] = limitCache.Update(id, usage, last?.Plan, DateTimeOffset.UtcNow);
+                        if (limits[id].Stale)
+                        {
+                            failures++;
+                            limitIssues[id] = "Codex вернул неполные данные о лимитах.";
+                        }
                     }
-                    catch (Exception) when (!cts.IsCancellationRequested)
+                    catch (Exception error) when (!cts.IsCancellationRequested)
                     {
                         failures++;
-                        limits[id] = (last ?? new Usage(null, null, null)) with { Stale = true };
+                        limitIssues[id] = error switch
+                        {
+                            PrismException known => known.Message,
+                            IOException => "Сбой чтения данных Codex.",
+                            UnauthorizedAccessException => "Нет доступа к локальным файлам.",
+                            System.Text.Json.JsonException => "Некорректный ответ Codex.",
+                            _ => "Ошибка обновления лимитов."
+                        };
+                        limits[id] = limitCache.Update(id, null, last?.Plan, DateTimeOffset.UtcNow);
                     }
                 }
                 finally { pool.Release(); }
             }));
+            limitCache.Save(sessions.Select(s => s.Profile.Id));
             message = completion?.Invoke() ?? "";
             if (readOnly && completion == null) message = "Вход доступен только для просмотра. Для переключения нужен файловый режим Codex.";
             if (warning != null) message += " " + warning;
             else if (failures > 0) message += runtime.Source == null
                 ? " Не удалось запустить Codex Desktop или CLI."
-                : " Не все лимиты обновлены. Проверьте вход в Codex.";
+                : limitIssues.Count > 0 && limitIssues.Values.Distinct().Count() == 1
+                    ? $" Не обновлено: {failures}. {limitIssues.Values.First()}"
+                    : " Не все лимиты обновлены. Наведи курсор на шкалу для подробностей.";
         }
         catch (OperationCanceledException) { message = "Операция отменена."; }
         catch (PrismException ex) { message = ex.Message; }
