@@ -263,7 +263,7 @@ internal sealed class Store(string home, string root, IProtection protection)
         Save(original, list);
     }
 
-    internal async Task Switch(string id, Func<Profile, Task> verify)
+    internal async Task Switch(string id, Func<Profile, Task> verify, Action? ensureIdle = null)
     {
         using var lease = Lock();
         var target = Load(Files.Read(vault, MaxVault)).SingleOrDefault(s => s.Profile.Id == id)
@@ -275,6 +275,7 @@ internal sealed class Store(string home, string root, IProtection protection)
             if (current.Profile.Id == id) return;
             Register(current);
         }
+        ensureIdle?.Invoke();
         Files.Replace(auth, previous, target.Data);
         try
         {

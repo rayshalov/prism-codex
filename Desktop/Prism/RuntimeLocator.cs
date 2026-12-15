@@ -89,18 +89,21 @@ internal static class RuntimeLocator
         roots.SelectMany(root => new[] { "codex", "Codex", "codex-desktop", "Codex Desktop", "chatgpt", "ChatGPT" }
             .SelectMany(app => Resources(Path.Combine(root, app, "resources"), false)));
 
+    internal static IEnumerable<(string Root, bool Store)> WindowsFolders(IEnumerable<string> packages, string local, string programFiles)
+    {
+        foreach (var package in packages) yield return (Path.Combine(package, "app"), true);
+        foreach (var root in new[] { programFiles, Path.Combine(local, "Programs") })
+            foreach (var app in new[] { "Codex", "ChatGPT", Path.Combine("OpenAI", "Codex"), Path.Combine("OpenAI", "ChatGPT") })
+                if (Path.IsPathFullyQualified(root)) yield return (Path.Combine(root, app), false);
+    }
+
     internal static IEnumerable<string> WindowsDesktop(IEnumerable<string> packages, string local, string programFiles)
     {
         bool installed = false;
-        foreach (var package in packages)
+        foreach (var (root, store) in WindowsFolders(packages, local, programFiles))
         {
-            installed = true;
-            foreach (var path in Resources(Path.Combine(package, "app", "resources"), true)) yield return path;
-        }
-        foreach (var root in new[] { programFiles, Path.Combine(local, "Programs") })
-        {
-            foreach (var app in new[] { "Codex", "ChatGPT", Path.Combine("OpenAI", "Codex"), Path.Combine("OpenAI", "ChatGPT") })
-                foreach (var path in Resources(Path.Combine(root, app, "resources"), true)) yield return path;
+            installed |= store;
+            foreach (var path in Resources(Path.Combine(root, "resources"), true)) yield return path;
         }
         // Some Store versions relocate the executable to a per-build directory.
         // Ignore leftover copies after uninstalling the desktop package.
@@ -127,6 +130,7 @@ internal static class RuntimeLocator
 // Ask Windows for the current user's registered installation, including non-default drives.
 internal static class WindowsPackages
 {
+    internal const string Family = "OpenAI.Codex_2p2nqsd0c76g0";
     private const int InsufficientBuffer = 122;
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern int GetPackagesByPackageFamily(string family, ref uint count,
@@ -137,15 +141,14 @@ internal static class WindowsPackages
 
     internal static IEnumerable<string> Locations()
     {
-        const string family = "OpenAI.Codex_2p2nqsd0c76g0";
         uint count = 0, length = 0;
-        if (GetPackagesByPackageFamily(family, ref count, null, ref length, IntPtr.Zero) != InsufficientBuffer)
+        if (GetPackagesByPackageFamily(Family, ref count, null, ref length, IntPtr.Zero) != InsufficientBuffer)
             yield break;
         var names = new IntPtr[count];
         var buffer = Marshal.AllocHGlobal(checked((int)length * sizeof(char)));
         try
         {
-            if (GetPackagesByPackageFamily(family, ref count, names, ref length, buffer) != 0) yield break;
+            if (GetPackagesByPackageFamily(Family, ref count, names, ref length, buffer) != 0) yield break;
             foreach (var pointer in names)
             {
                 if (Marshal.PtrToStringUni(pointer) is not string name) continue;

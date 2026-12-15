@@ -259,8 +259,8 @@ internal sealed partial class Dashboard : Window
         timer.Stop();
         var dialog = new Window
         {
-            Width = 445,
-            Height = 230,
+            Width = 460,
+            Height = 250,
             CanResize = false,
             Background = Paper,
             Title = "Prism",
@@ -271,6 +271,7 @@ internal sealed partial class Dashboard : Window
         body.Children.Add(Text(remove ? "Удалить сохранённый вход?" : "Переключить аккаунт?", 21, true));
         body.Children.Add(Text(p.Email ?? p.Name, 14, true));
         var info = Text(remove ? "В этот аккаунт можно будет войти заново через браузер." :
+            OperatingSystem.IsWindows() ? "Завершите задачи и отдельные сеансы CLI. Prism закроет Codex и откроет его с выбранным аккаунтом." :
             "Завершите задачи и закройте Codex и CLI. После переключения откройте их снова.", 13, false, Muted);
         info.TextWrapping = TextWrapping.Wrap;
         body.Children.Add(info);
@@ -289,10 +290,25 @@ internal sealed partial class Dashboard : Window
             RenderPage();
             return;
         }
+        var result = "Вход переключён. Можно открыть Codex.";
         Run(remove ? "Удаляю вход…" : "Проверяю аккаунт…", async _ =>
         {
             if (remove) { store.Remove(p.Id); return; }
             await runtime.Check();
+            if (OperatingSystem.IsWindows())
+            {
+                var current = store.Snapshot();
+                if (current.Unsupported || !current.Profiles.Any(s => s.Profile.Id == p.Id))
+                    throw new PrismException("Проверьте вход и обновите список аккаунтов.");
+                if (current.Active?.Profile.Id == p.Id) { result = "Этот аккаунт уже активен."; return; }
+                result = await WindowsSwitch.Run(new WindowsClient(),
+                    guard => store.Switch(p.Id, runtime.Verify, guard),
+                    text => Dispatcher.UIThread.Post(() =>
+                    {
+                        if (switching) { message = text; RenderPage(); }
+                    }));
+                return;
+            }
             foreach (var name in new[] { "codex", "Codex", "ChatGPT" })
             {
                 var tasks = Process.GetProcessesByName(name);
@@ -300,7 +316,7 @@ internal sealed partial class Dashboard : Window
                 if (tasks.Length != 0) throw new PrismException("Сначала закройте Codex, ChatGPT и CLI.");
             }
             await store.Switch(p.Id, runtime.Verify);
-        }, isSwitch: !remove);
+        }, isSwitch: !remove, completion: () => remove ? "" : result);
     }
 
     private void Refresh() => Run("Проверяю тарифы и лимиты…", _ => Task.CompletedTask);
@@ -369,7 +385,7 @@ internal sealed partial class Dashboard : Window
                 }
                 finally { pool.Release(); }
             }));
-            message = isSwitch ? "Вход переключён. Можно открыть Codex." : completion?.Invoke() ?? "";
+            message = completion?.Invoke() ?? "";
             if (readOnly && completion == null) message = "Вход доступен только для просмотра. Для переключения нужен файловый режим Codex.";
             if (warning != null) message += " " + warning;
             else if (failures > 0) message += runtime.Source == null

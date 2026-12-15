@@ -4,6 +4,15 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
+#if WINDOWS
+if (Path.GetFileName(Environment.ProcessPath) == "Codex.exe" && File.Exists(Path.Combine(AppContext.BaseDirectory, ".fixture")))
+{
+    WindowsFixture.Show();
+    return;
+}
+if (args.Contains("--windows-desktop")) await WindowsFixture.CheckSwitch();
+#endif
+
 if (args.Contains("app-server")) { Server(); return; }
 
 if (args is ["--history-export" or "--history-import", var testHome, var archivePath])
@@ -71,6 +80,7 @@ try
         store.ExportProfiles(imported.Profiles.Select(s => s.Profile.Id).ToArray(), destination, phrase);
         return;
     }
+    await SwitchChecks.Run(Check, Reject);
     var first = Fixture("alpha");
     var fresh = Fixture("alpha", "fresh");
     var second = Fixture("beta");
@@ -157,6 +167,9 @@ try
         File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "transfer latest saved login without switching");
     await Reject(() => store.Switch(second.Profile.Id, _ => throw new PrismException("fail")), "verification rejection");
     Check(File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "rollback restores current bytes");
+    await Reject(() => store.Switch(second.Profile.Id, client.Verify, () => throw new PrismException("reopened")),
+        "reopened desktop blocked under store lock");
+    Check(File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "guard did not replace active login");
     await store.Switch(second.Profile.Id, client.Verify);
     var snapshot = store.Snapshot();
     Check(snapshot.Active?.Profile.Id == second.Profile.Id && snapshot.Profiles.Any(s => s.Data.SequenceEqual(fresh.Data)),
