@@ -2,6 +2,7 @@
 Run on macOS after ./test-app.sh and dotnet build Desktop/Checks -c Release.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -33,7 +34,7 @@ def server(home):
                 return msg["result"]
 
     try:
-        request("initialize", clientInfo=dict(name="prism_switch", version="1.8.0"), capabilities=dict(experimentalApi=True))
+        request("initialize", clientInfo=dict(name="prism_switch", version="1.9.0"), capabilities=dict(experimentalApi=True))
         proc.stdin.write('{"method":"initialized"}\n')
         proc.stdin.flush()
         yield request
@@ -139,6 +140,25 @@ with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(read+["--history-import",out,file],check=True)
         verify(out,ids,dest)
         print("PASS archive, remap, duplicate, project, restart and resume", i)
+        for mode, expected in [("current", ids), (ids[1], ids[1:])]:
+            target = root / f"scoped-{i}-{mode}"
+            target.mkdir()
+            archive = target.with_suffix(".prismhistory")
+            subprocess.run(write+["--history-export",source,archive], check=True,
+                           env=dict(os.environ, PRISM_TEST_SELECTION=mode))
+            subprocess.run(read+["--history-import",target,archive], check=True)
+            with server(target) as rpc:
+                projects = rpc("project/list")["data"]
+                assert [p["name"] for p in projects] == ["Проект"]
+                chats = [t["id"] for archived in (False, True) for t in
+                         rpc("thread/list", archived=archived, modelProviders=[])["data"]]
+                assert chats == expected, chats
+        for invalid in ["", ids[0]+","+str(uuid.uuid4())]:
+            archive = root / "invalid.prismhistory"
+            result = subprocess.run(write+["--history-export",source,archive], capture_output=True,
+                                    env=dict(os.environ, PRISM_TEST_SELECTION=invalid))
+            assert result.returncode != 0 and not archive.exists()
+        print("PASS current, selected archive, related projects and stale selection", i)
     paged = root / "paged"
     paged.mkdir()
     tid = paginated(paged)

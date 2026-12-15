@@ -82,6 +82,17 @@ struct Checks {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
         let runtime = CodexRuntime(executable: executable)
 
+        try await record("picker includes other local chats and current account scope excludes them") {
+            let choices = try await runtime.historyChoices(home: stage)
+            try check(choices.map { $0.title } == ["Other local chat"], "unexpected catalog")
+            let url = root.appendingPathComponent("current.prismhistory")
+            do {
+                _ = try await runtime.exportHistory(home: stage, to: url, password: "synthetic history", scope: .current) { _, _ in }
+                try check(false, "current scope included other chats")
+            } catch PrismError.historyEmpty {}
+            try check(!FileManager.default.fileExists(atPath: url.path), "empty scope wrote a file")
+        }
+
         try await record("distinct identities sharing a workspace and stable token refresh") {
             try check(alex.identity.id != dana.identity.id, "same workspace collapsed two users")
             try check(alex.identity.id == rotatedAlex.identity.id, "refresh changed the identity")
@@ -374,6 +385,13 @@ struct Checks {
                 let capabilities = params?["capabilities"] as? [String: Any]
                 experimental = capabilities?["experimentalApi"] as? Bool == true
                 try send(["id": id, "result": ["userAgent": "fixture"]])
+            case "project/list":
+                try send(["id": id, "result": ["data": [[String: Any]]()]])
+            case "thread/list":
+                let params = request["params"] as? [String: Any]
+                let include = params?["currentAccountOnly"] as? Bool == false && params?["archived"] as? Bool == false
+                let rows = include ? [["id": "other", "name": "Other local chat"]] : []
+                try send(["id": id, "result": ["data": rows]])
             case "config/read":
                 let mode = FileManager.default.fileExists(atPath: home.appendingPathComponent("use-keyring").path) ? "keyring" : "file"
                 try send(["id": id, "result": ["config": ["cli_auth_credentials_store": mode]]])

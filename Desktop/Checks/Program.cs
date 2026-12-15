@@ -22,8 +22,14 @@ if (args is ["--history-export" or "--history-import", var testHome, var archive
         throw new Exception("Isolated test home required");
     var runtime = new Codex(testHome);
     const string historyPass = "Test Unicode перенос 🔒";
+    HistoryScope scope = Environment.GetEnvironmentVariable("PRISM_TEST_SELECTION") switch
+    {
+        null => new HistoryScope.All(),
+        "current" => new HistoryScope.Current(),
+        var ids => new HistoryScope.Selected(ids.Split(',', StringSplitOptions.RemoveEmptyEntries).ToHashSet())
+    };
     Console.WriteLine(args[0] == "--history-export"
-        ? await runtime.ExportHistory(archivePath, historyPass, (_, _) => { }, default)
+        ? await runtime.ExportHistory(archivePath, historyPass, (_, _) => { }, default, scope)
         : await runtime.ImportHistory(archivePath, historyPass, (_, _) => Task.FromResult<string?>(Path.Combine(parent, "destination")), (_, _) => { }, default));
     return;
 }
@@ -85,6 +91,12 @@ try
     var fresh = Fixture("alpha", "fresh");
     var second = Fixture("beta");
     var client = new Codex(home, () => [new(Environment.ProcessPath!, true), new(Environment.ProcessPath!, false)]);
+    var catalog = await client.HistoryChoices(default);
+    Check(catalog is [{ Title: "Other local chat" }], "picker includes chats outside the current account");
+    var historyFile = Path.Combine(root, "current.prismhistory");
+    await Reject(() => client.ExportHistory(historyFile, phrase, (_, _) => { }, default, new HistoryScope.Current()),
+        "current account filter excludes unrelated local history");
+    Check(!File.Exists(historyFile), "empty scope leaves no archive");
     static string Touch(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -232,6 +244,12 @@ static void Server()
         switch (method)
         {
             case "initialize": Send(new { id, result = new { } }); break;
+            case "project/list": Send(new { id, result = new { data = Array.Empty<object>() } }); break;
+            case "thread/list":
+                var include = p!["currentAccountOnly"]!.GetValue<bool>() == false && !p["archived"]!.GetValue<bool>();
+                object[] rows = include ? [new { id = "other", name = "Other local chat" }] : [];
+                Send(new { id, result = new { data = rows } });
+                break;
             case "config/read": Send(new { id, result = new { config = new { cli_auth_credentials_store = "file" } } }); break;
             case "account/read": Send(new { id, result = new { account = new { type = "chatgpt", email = "beta@example.com" } } }); break;
             case "account/login/start":

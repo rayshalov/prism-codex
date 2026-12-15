@@ -12,7 +12,13 @@ enum HistoryCheck {
         let runtime = try CodexRuntime.locate()
         let password = "Test Unicode перенос 🔒"
         if CommandLine.arguments[1] == "--history-export" {
-            let result = try await runtime.exportHistory(home: home, to: file, password: password) { _,_ in }
+            let scope: HistoryScope
+            switch ProcessInfo.processInfo.environment["PRISM_TEST_SELECTION"] {
+            case nil: scope = .all
+            case "current": scope = .current
+            case let ids?: scope = .selected(Set(ids.split(separator: ",").map(String.init)))
+            }
+            let result = try await runtime.exportHistory(home: home, to: file, password: password, scope: scope) { _,_ in }
             print("export",result.chats,result.projects,result.empty)
         } else {
             let result = try await runtime.importHistory(home: home, from: file, password: password, choose: { _,_ in

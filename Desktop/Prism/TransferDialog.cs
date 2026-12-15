@@ -54,7 +54,7 @@ internal sealed partial class Dashboard
                 selected = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
                 {
                     Title = history ? "Экспорт чатов и проектов" : "Экспорт аккаунтов",
-                    SuggestedFileName = history ? "Codex.prismhistory" : "Prism-accounts.prism",
+                    SuggestedFileName = history ? $"Codex-{DateTime.Now:yyyy-MM-dd-HHmmss}.prismhistory" : "Prism-accounts.prism",
                     DefaultExtension = ext,
                     FileTypeChoices = [type],
                     ShowOverwritePrompt = true
@@ -76,11 +76,12 @@ internal sealed partial class Dashboard
             if (path == null || !string.Equals(Path.GetExtension(path), "." + ext, StringComparison.OrdinalIgnoreCase))
                 throw new PrismException($"Выберите локальный файл с расширением .{ext}.");
             var ids = profiles.Select(p => p.Id).ToArray();
-            var password = await PasswordDialog(exporting, file.Name, ids.Length, history);
-            if (password == null) return;
+            var options = await PasswordDialog(exporting, file.Name, ids.Length, history);
+            if (options == null) return;
+            var password = options.Password;
             if (history)
             {
-                await HistoryTransfer(exporting, path, password);
+                await HistoryTransfer(exporting, path, password, options.Scope);
                 return;
             }
             string result = "";
@@ -120,7 +121,7 @@ internal sealed partial class Dashboard
         return folder?.TryGetLocalPath();
     }
 
-    private async Task HistoryTransfer(bool exporting, string path, string password)
+    private async Task HistoryTransfer(bool exporting, string path, string password, HistoryScope scope)
     {
         using var cts = new CancellationTokenSource();
         operation = cts;
@@ -139,7 +140,7 @@ internal sealed partial class Dashboard
             async Task<string?> Folder(string name, string source) =>
                 await Dispatcher.UIThread.InvokeAsync(() => ChooseFolder(name, source));
             message = await Task.Run(() => exporting
-                ? runtime.ExportHistory(path, password, Progress, cts.Token)
+                ? runtime.ExportHistory(path, password, Progress, cts.Token, scope)
                 : runtime.ImportHistory(path, password, Folder, Progress, cts.Token));
         }
         catch (OperationCanceledException) { message = "Перенос отменён."; }
@@ -153,11 +154,11 @@ internal sealed partial class Dashboard
         }
     }
 
-    private async Task<string?> PasswordDialog(bool exporting, string filename, int count, bool history = false)
+    private async Task<TransferOptions?> PasswordDialog(bool exporting, string filename, int count, bool history = false)
     {
         var dialog = new Window
         {
-            Width = 455,
+            Width = history && exporting ? 500 : 455,
             SizeToContent = SizeToContent.Height,
             CanResize = false,
             Background = Paper,
@@ -177,7 +178,7 @@ internal sealed partial class Dashboard
             ? "Текст локальных чатов, включая архив, проекты и пути к папкам. Файлы, вложения и вывод инструментов не копируются."
             : "Открывайте только свою историю. Выберите местные папки для проектов. Существующие чаты останутся без изменений.";
         info.TextWrapping = TextWrapping.Wrap;
-        body.Children.Add(info);
+        if (!history || !exporting) body.Children.Add(info);
         TextBox Input(string label) => new()
         {
             PasswordChar = '●',
@@ -192,32 +193,36 @@ internal sealed partial class Dashboard
         var password = Input(exporting ? "Новый пароль, минимум 12 символов" : "Пароль файла");
         var repeat = Input("Повторите пароль");
         var hint = Text("Восстановить пароль от файла нельзя.", 12, false, Muted);
-        body.Children.Add(password);
-        if (exporting) { body.Children.Add(repeat); body.Children.Add(hint); }
+        bool scopeValid = true;
+        Func<HistoryScope> scope = () => new HistoryScope.All();
+
         var buttons = Stack(10, true);
         buttons.HorizontalAlignment = HorizontalAlignment.Right;
         var cancel = ActionButton("Отмена", () => dialog.Close());
         cancel.IsCancel = true;
         buttons.Children.Add(cancel);
         var confirm = ActionButton(exporting ? "Зашифровать и сохранить" : "Импортировать",
-            () => dialog.Close(password.Text), true);
+            () => dialog.Close(new TransferOptions(password.Text!, scope())), true);
         confirm.IsDefault = true;
         confirm.IsEnabled = false;
         buttons.Children.Add(confirm);
-        void Validate(object? sender, TextChangedEventArgs e)
+        void Validate()
         {
             var phrase = (password.Text ?? "").Normalize();
             var match = !exporting || phrase == (repeat.Text ?? "").Normalize();
             hint.Text = !match && !string.IsNullOrEmpty(repeat.Text) ? "Пароли не совпадают" : "Восстановить пароль от файла нельзя.";
-            confirm.IsEnabled = match && !string.IsNullOrWhiteSpace(phrase) &&
+            confirm.IsEnabled = scopeValid && match && !string.IsNullOrWhiteSpace(phrase) &&
                 phrase.EnumerateRunes().Count() >= 12 && Encoding.UTF8.GetByteCount(phrase) <= 1024;
         }
-        password.TextChanged += Validate;
-        repeat.TextChanged += Validate;
+        password.TextChanged += (_, _) => Validate();
+        repeat.TextChanged += (_, _) => Validate();
+        if (history && exporting) scope = AddHistoryPicker(dialog, body, ok => { scopeValid = ok; Validate(); });
+        body.Children.Add(password);
+        if (exporting) { body.Children.Add(repeat); body.Children.Add(hint); }
         body.Children.Add(buttons);
         dialog.Content = body;
         dialog.Opened += (_, _) => password.Focus();
-        try { return await dialog.ShowDialog<string?>(this); }
+        try { return await dialog.ShowDialog<TransferOptions?>(this); }
         finally { password.Text = repeat.Text = ""; }
     }
 }

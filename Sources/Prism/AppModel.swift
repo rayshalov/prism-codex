@@ -119,7 +119,7 @@ final class AppModel: ObservableObject {
         catch { show(message(error), error: true) }
     }
 
-    func transfer(_ request: TransferRequest, password: String) {
+    func transfer(_ request: TransferRequest, password: String, scope: HistoryScope) {
         guard let store = store else { return }
         if request.history {
             perform(request.exporting ? "Читаю историю Codex…" : "Проверяю историю…", cancellable: request.exporting) {
@@ -128,7 +128,7 @@ final class AppModel: ObservableObject {
                     await self?.historyProgress(number, total)
                 }
                 if request.exporting {
-                    let result = try await runtime.exportHistory(home: self.home, to: request.url, password: password,
+                    let result = try await runtime.exportHistory(home: self.home, to: request.url, password: password, scope: scope,
                                                                  progress: progress)
                     self.show("Чатов — \(result.chats), проектов — \(result.projects), без текста — \(result.empty).")
                 } else {

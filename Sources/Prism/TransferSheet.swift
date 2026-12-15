@@ -41,7 +41,12 @@ struct TransferRequest: Identifiable {
         panel.allowedContentTypes = [UTType(filenameExtension: history ? "prismhistory" : "prism") ?? .data]
         panel.title = history ? "Чаты и проекты" : (exporting ? "Экспорт аккаунтов" : "Импорт аккаунтов")
         panel.prompt = exporting ? "Продолжить" : "Открыть"
-        if exporting { panel.nameFieldStringValue = history ? "Codex.prismhistory" : "Prism-accounts.prism" }
+        if exporting {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+            panel.nameFieldStringValue = history ? "Codex-\(formatter.string(from: Date())).prismhistory" : "Prism-accounts.prism"
+        }
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         return Self(url: url, exporting: exporting, profiles: profiles, history: history)
     }
@@ -55,10 +60,95 @@ struct TransferSheet: View {
     @State private var password = ""
     @State private var repeatPassword = ""
     @FocusState private var focused: Bool
+    @State private var mode: Mode = .all
+    @State private var choices: [HistoryChoice]?
+    @State private var selected = Set<String>()
+    @State private var search = ""
+    @State private var loadError = false
+
+    private enum Mode { case all, current, selected }
+    private var scope: HistoryScope {
+        switch mode {
+        case .all: return .all
+        case .current: return .current
+        case .selected: return .selected(selected)
+        }
+    }
+
+    private var visible: [HistoryChoice] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (choices ?? []).filter {
+            term.isEmpty || $0.title.localizedCaseInsensitiveContains(term) ||
+            ($0.project?.localizedCaseInsensitiveContains(term) ?? false)
+        }
+    }
+
+    private var historyPicker: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Picker("Экспортировать", selection: $mode) {
+                Text("Все локальные").tag(Mode.all)
+                Text("Текущий аккаунт").tag(Mode.current)
+                Text("Выбрать чаты").tag(Mode.selected)
+            }.labelsHidden().pickerStyle(.segmented)
+            switch mode {
+            case .all:
+                Text("Все доступные локальные чаты и проекты на этом Mac, включая другие аккаунты и архив.")
+                    .fixedSize(horizontal: false, vertical: true)
+            case .current:
+                Text("Чаты, видимые текущему аккаунту Codex, и связанные проекты.").fixedSize(horizontal: false, vertical: true)
+            case .selected:
+                HStack {
+                    TextField("Поиск по названию или проекту", text: $search)
+                        .textFieldStyle(.roundedBorder)
+                    Text("Выбрано — \(selected.count)").monospacedDigit()
+                }
+                Group {
+                    if loadError {
+                        Text("Не удалось загрузить список. Обнови Codex и повтори.").foregroundStyle(.secondary)
+                    } else if choices == nil {
+                        ProgressView("Загружаю список…").controlSize(.small)
+                    } else if visible.isEmpty {
+                        Text("Чаты не найдены").foregroundStyle(.secondary)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(visible) { chat in
+                                    Toggle(isOn: Binding(get: { selected.contains(chat.id) }, set: { on in
+                                        if on { selected.insert(chat.id) } else { selected.remove(chat.id) }
+                                    })) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(chat.title).fontWeight(.medium).lineLimit(1)
+                                            HStack(spacing: 5) {
+                                                Text(chat.project ?? "Без проекта").lineLimit(1)
+                                                if chat.archived { Text("· Архив") }
+                                                Spacer()
+                                                Text(chat.updated, style: .date)
+                                            }.font(.caption).foregroundStyle(.secondary)
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                    }.toggleStyle(.checkbox).padding(.horizontal, 10).padding(.vertical, 7)
+                                    Divider()
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity).frame(height: 164)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                .task {
+                    guard choices == nil else { return }
+                    loadError = false
+                    do {
+                        choices = try await CodexRuntime.locate().historyChoices(home: model.home)
+                    } catch { if !Task.isCancelled { loadError = true } }
+                }
+            }
+        }.font(.system(size: 12))
+    }
+
     private var exporting: Bool { request.exporting }
     private var valid: Bool {
         let phrase = password.precomposedStringWithCanonicalMapping
-        return !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        return (mode != .selected || !selected.isEmpty) && !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (12...1024).contains(phrase.unicodeScalars.count) && phrase.utf8.count <= 1024 &&
             (!exporting || password == repeatPassword)
     }
@@ -68,8 +158,12 @@ struct TransferSheet: View {
             Label(request.title, systemImage: "lock.shield")
                 .font(.system(size: 20, weight: .semibold))
             Text(request.url.lastPathComponent).lineLimit(1).truncationMode(.middle).font(.system(size: 12, design: .monospaced))
-            Text(request.explanation)
-                .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if request.history && exporting {
+                historyPicker
+            } else {
+                Text(request.explanation)
+                    .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             VStack(alignment: .leading, spacing: 9) {
                 SecureField(exporting ? "Новый пароль, минимум 12 символов" : "Пароль файла", text: $password)
                     .focused($focused)
@@ -84,12 +178,12 @@ struct TransferSheet: View {
                 Spacer()
                 Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(exporting ? "Зашифровать и сохранить" : "Импортировать") {
-                    model.transfer(request, password: password)
+                    model.transfer(request, password: password, scope: scope)
                     dismiss()
                 }.keyboardShortcut(.defaultAction).disabled(!valid)
             }
         }
-        .padding(24).frame(width: 440).background(Palette.background(scheme))
+        .padding(24).frame(width: request.history && exporting ? 500 : 440).background(Palette.background(scheme))
         .onAppear { focused = true }
         .onDisappear { password = ""; repeatPassword = "" }
     }

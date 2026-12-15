@@ -6,6 +6,15 @@ using System.Text.Json.Nodes;
 
 namespace Prism;
 
+internal abstract record HistoryScope
+{
+    internal sealed record All : HistoryScope;
+    internal sealed record Current : HistoryScope;
+    internal sealed record Selected(IReadOnlySet<string> Ids) : HistoryScope;
+}
+
+internal sealed record HistoryChoice(string Id, string Title, string? Project, bool Archived, long Updated);
+
 internal sealed partial class Codex
 {
     private const int HistoryLimit = 65 * 1024 * 1024;
@@ -62,13 +71,14 @@ internal sealed partial class Codex
     private static string[] Roots(JsonNode row) => (row["roots"] as JsonArray ?? [])
         .Select(root => root?["path"].Text()).OfType<string>().ToArray();
 
-    internal async Task<string> ExportHistory(string path, string password, Action<int, int> progress, CancellationToken token)
+    private sealed record Catalog(List<Project> Projects, List<Chat> Chats, HashSet<string> Paginated,
+        List<HistoryChoice> Choices);
+
+    private static async Task<Catalog> LoadCatalog(Rpc rpc, HistoryScope scope, CancellationToken token)
     {
-        if (!path.EndsWith(".prismhistory", StringComparison.OrdinalIgnoreCase)) throw new PrismException("Нужен файл .prismhistory.");
-        var previous = Files.Read(path, HistoryLimit);
-        using var rpc = Start(home, null, token);
-        rpc.History = true;
-        await rpc.Initialize(true);
+        const string changed = "Проверьте выбор чатов. Список мог измениться.";
+        var selected = (scope as HistoryScope.Selected)?.Ids;
+        if (selected is { Count: 0 }) throw new PrismException(changed);
         var projects = new List<Project>();
         var chats = new List<Chat>();
         var paginated = new HashSet<string>();
@@ -78,16 +88,50 @@ internal sealed partial class Codex
                 row["name"].Text() ?? throw new PrismException(ReadError), Roots(row)));
         foreach (var archived in new[] { false, true })
         {
-            await foreach (var row in Pages(rpc, "thread/list", ThreadFilter(archived, true), token))
+            await foreach (var row in Pages(rpc, "thread/list", ThreadFilter(archived, scope is HistoryScope.Current), token))
             {
                 var id = row["id"].Text() ?? throw new PrismException(ReadError);
-                if (!ids.Add(id)) continue;
+                if (selected?.Contains(id) == false || !ids.Add(id)) continue;
                 if (row["historyMode"].Text() == "paginated") paginated.Add(id);
                 var title = row["name"].Text() ?? string.Concat((row["preview"].Text() ?? "Без названия").EnumerateRunes().Take(100));
                 chats.Add(new(id, title, row["cwd"].Text() ?? "", row["projectId"].Text() ?? "",
                     row["updatedAt"]?.GetValue<long>() ?? 0, archived, []));
             }
         }
+        if (selected != null && !ids.SetEquals(selected)) throw new PrismException(changed);
+        var related = new HashSet<string>();
+        var choices = new List<HistoryChoice>();
+        var roots = projects.SelectMany(p => p.Roots.Select(r => (Root: r.Replace('\\', '/'), Project: p)))
+            .Where(x => x.Root.Length != 0).OrderByDescending(x => x.Root.Length).ToArray();
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var chat in chats)
+        {
+            var cwd = chat.Cwd.Replace('\\', '/');
+            var project = chat.Project.Length != 0 ? projects.FirstOrDefault(p => p.Id == chat.Project) :
+                roots.FirstOrDefault(x => cwd.Equals(x.Root, comparison) || cwd.StartsWith(x.Root + "/", comparison)).Project;
+            if (project != null) related.Add(project.Id);
+            choices.Add(new(chat.Id, chat.Title, project?.Name, chat.Archived, chat.Updated));
+        }
+        if (scope is not HistoryScope.All) projects.RemoveAll(p => !related.Contains(p.Id));
+        return new(projects, chats, paginated, choices);
+    }
+
+    internal async Task<List<HistoryChoice>> HistoryChoices(CancellationToken token)
+    {
+        using var rpc = Start(home, null, token);
+        rpc.History = true;
+        await rpc.Initialize(true);
+        return (await LoadCatalog(rpc, new HistoryScope.All(), token)).Choices;
+    }
+
+    internal async Task<string> ExportHistory(string path, string password, Action<int, int> progress, CancellationToken token, HistoryScope? scope = null)
+    {
+        if (!path.EndsWith(".prismhistory", StringComparison.OrdinalIgnoreCase)) throw new PrismException("Нужен файл .prismhistory.");
+        var previous = Files.Read(path, HistoryLimit);
+        using var rpc = Start(home, null, token);
+        rpc.History = true;
+        await rpc.Initialize(true);
+        var (projects, chats, paginated, _) = await LoadCatalog(rpc, scope ?? new HistoryScope.All(), token);
         if (chats.Count == 0 && projects.Count == 0) throw new PrismException("Codex не вернул локальных чатов и проектов.");
         long bytes = 0;
         int n = 0;
