@@ -4,3 +4,6 @@ dist/
 .DS_Store
 auth.json
 *.tmp
+
+Desktop/**/bin/
+Desktop/**/obj/

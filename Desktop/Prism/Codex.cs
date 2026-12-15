@@ -1,0 +1,228 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace Prism;
+
+internal sealed class Codex(string home, Func<IEnumerable<CodexBinary>>? locate = null)
+{
+    private volatile string? source;
+    internal string? Source => source;
+
+    private Rpc Start(string directory, string? mode, CancellationToken token)
+    {
+        var found = false;
+        foreach (var bin in (locate ?? RuntimeLocator.Find)())
+        {
+            found = true;
+            try
+            {
+                var rpc = new Rpc(bin.Path, directory, mode, token);
+                source = bin.Desktop ? "Codex Desktop" : "Codex CLI";
+                return rpc;
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // A Store binary may be present but inaccessible. Only retry process creation.
+            }
+        }
+        source = null;
+        throw new PrismException(found
+            ? "Не удалось запустить Codex. Проверьте права на запуск Desktop или CLI."
+            : "Установите Codex Desktop или добавьте Codex CLI в PATH.");
+    }
+
+    private async Task<T> Run<T>(string? mode, Func<Rpc, Task<T>> action, CancellationToken token, bool requireFile = true)
+    {
+        var directory = mode == null ? home : Directory.CreateTempSubdirectory("Prism-").FullName;
+        try
+        {
+            using var rpc = Start(directory, mode, token);
+            await rpc.Initialize(mode == "ephemeral");
+            if (mode == null && requireFile)
+            {
+                var config = await rpc.Request("config/read", new { includeLayers = false });
+                if (config["config"]?["cli_auth_credentials_store"].Text() != "file")
+                    throw new PrismException("Для переключения нужен файловый режим Codex (file). Настройки не изменены.");
+            }
+            return await action(rpc);
+        }
+        finally
+        {
+            if (mode != null) Directory.Delete(directory, true);
+        }
+    }
+
+    internal Task Check() => Run(null, _ => Task.FromResult(true), default);
+
+    // When no file exists, let Codex read its own login. Never export a keyring session.
+    internal Task<(Profile? Profile, Usage? Limits)> ReadCurrent(CancellationToken token) =>
+        Run<(Profile?, Usage?)>(null, async rpc =>
+        {
+            var account = (await rpc.Request("account/read", new { refreshToken = false }))["account"];
+            if (account?["type"].Text() != "chatgpt") return (null, null);
+            var email = account["email"].Text();
+            var workspace = account["accountId"].Text() ?? account["chatgptAccountId"].Text();
+            var profile = new Profile("current", workspace ?? "", email?.Split('@')[0] ?? "Аккаунт Codex",
+                email, account["planType"].Text());
+            try
+            {
+                var result = await rpc.Request("account/rateLimits/read", new { });
+                if (workspace != null && result["accountId"].Text() is string id && workspace != id)
+                    return (profile, null);
+                return (profile, Usage.Parse(result));
+            }
+            catch (PrismException) { return (profile, null); }
+        }, token, requireFile: false);
+
+    internal Task Verify(Profile expected) => Run(null, async rpc =>
+    {
+        var account = (await rpc.Request("account/read", new { refreshToken = false }))["account"];
+        var workspace = account?["accountId"].Text() ?? account?["chatgptAccountId"].Text();
+        if (account?["type"].Text() != "chatgpt" ||
+            (expected.Email != null && !string.Equals(expected.Email, account["email"].Text(), StringComparison.OrdinalIgnoreCase)) ||
+            (workspace != null && expected.Workspace != workspace))
+            throw new PrismException("Codex не подтвердил выбранный аккаунт.");
+        return true;
+    }, default);
+
+    internal Task<Session> Login(CancellationToken token, Action<Uri>? open = null) => Run("file", async rpc =>
+    {
+        var result = await rpc.Request("account/login/start", new { type = "chatgpt" });
+        if (!Uri.TryCreate(result["authUrl"].Text(), UriKind.Absolute, out var url)
+            || url.Scheme != "https" || url.Port != 443 || url.UserInfo.Length != 0
+            || url.Host is not ("auth.openai.com" or "auth0.openai.com" or "chatgpt.com"))
+            throw new PrismException("Codex не вернул допустимый адрес входа.");
+        if (open != null) open(url);
+        else Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })?.Dispose();
+        var completed = await rpc.LoginComplete();
+        if (completed["success"]?.GetValue<bool>() != true ||
+            completed["loginId"].Text() != result["loginId"].Text() ||
+            Files.Read(Path.Combine(rpc.Directory, "auth.json")) is not byte[] data)
+            throw new PrismException("Вход не завершён.");
+        return Session.Parse(data);
+    }, token);
+
+    internal Task<Usage> Limits(Session session, CancellationToken token) => Run("ephemeral", async rpc =>
+    {
+        var login = await rpc.Request("account/login/start", new
+        {
+            type = "chatgptAuthTokens",
+            accessToken = session.Access,
+            chatgptAccountId = session.Profile.Workspace,
+            chatgptPlanType = session.Profile.Plan
+        });
+        if (login["type"].Text() != "chatgptAuthTokens") throw new PrismException("Ошибка чтения лимитов.");
+        var result = await rpc.Request("account/rateLimits/read", new { });
+        if (result["accountId"].Text() is string account && account != session.Profile.Workspace)
+            throw new PrismException("Лимиты другого аккаунта.");
+        return Usage.Parse(result);
+    }, token);
+}
+
+internal sealed class Rpc : IDisposable
+{
+    private readonly Process process;
+    private readonly CancellationToken token;
+    private int sequence;
+    private JsonNode? loginComplete;
+    internal string Directory { get; }
+
+    internal Rpc(string executable, string directory, string? mode, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        this.token = token;
+        Directory = directory;
+        var info = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetPathRoot(directory)!,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = Encoding.UTF8
+        };
+        foreach (var key in new[] { "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
+                     "CODEX_AUTH_TOKEN", "OPENAI_BASE_URL", "OPENAI_CHATGPT_TOKEN" })
+            info.Environment.Remove(key);
+        info.Environment["CODEX_HOME"] = directory;
+        if (mode != null)
+        {
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add($"cli_auth_credentials_store=\"{mode}\"");
+        }
+        info.ArgumentList.Add("app-server");
+        info.ArgumentList.Add("--listen");
+        info.ArgumentList.Add("stdio://");
+        process = Process.Start(info) ?? throw new PrismException("Codex не запустился.");
+        _ = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+    }
+
+    internal async Task Initialize(bool experimental)
+    {
+        await Request("initialize", new
+        {
+            clientInfo = new { name = "prism_switch", version = "1.6.1" },
+            capabilities = new { experimentalApi = experimental }
+        });
+        await Send(new { method = "initialized" });
+    }
+
+    private Task Send(object message) => process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message));
+
+    internal async Task<JsonNode> Request(string method, object parameters)
+    {
+        var id = ++sequence;
+        await Send(new { id, method, @params = parameters });
+        return await Receive(id);
+    }
+
+    internal Task<JsonNode> LoginComplete() => loginComplete == null ? Receive(null) : Task.FromResult(loginComplete);
+
+    private async Task<JsonNode> Receive(int? id)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(id == null ? 600 : 20));
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync(deadline.Token) is string line)
+            {
+                if (line.Length > 2_000_000) break;
+                if (JsonNode.Parse(line) is not JsonObject node) continue;
+                var method = node["method"].Text();
+                if (method == "account/chatgptAuthTokens/refresh")
+                    throw new PrismException("Обновите вход в аккаунт для проверки лимитов.");
+                if (method == "account/login/completed")
+                {
+                    loginComplete = node["params"];
+                    if (id == null && loginComplete != null) return loginComplete;
+                }
+                if (id != null && method == null && node["id"].Number() == id)
+                    return node["result"] ?? throw new PrismException("Codex отклонил запрос. Проверьте версию Codex и вход.");
+            }
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new PrismException("Превышено время ожидания Codex.");
+        }
+        throw new PrismException("Codex завершился без ответа.");
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            try { process.StandardInput.Close(); } catch (IOException) { }
+            if (!process.WaitForExit(700))
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                process.WaitForExit(3000);
+            }
+        }
+        finally { process.Dispose(); }
+    }
+}

@@ -1,0 +1,241 @@
+using Prism;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+if (args.Contains("app-server")) { Server(); return; }
+
+static void Check(bool success, string name)
+{
+    if (!success) throw new Exception(name);
+    Console.WriteLine($"PASS {name}");
+}
+
+static async Task Reject(Func<Task> action, string name)
+{
+    try { await action(); }
+    catch (PrismException) { Check(true, name); return; }
+    throw new Exception(name);
+}
+
+static Session Fixture(string name, string revision = "old")
+{
+    var claims = new Dictionary<string, object>
+    {
+        ["name"] = name,
+        ["email"] = name + "@example.com",
+        ["sub"] = name,
+        ["https://api.openai.com/auth"] = new { chatgpt_account_id = "shared", chatgpt_plan_type = "plus" }
+    };
+    var payload = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(claims)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    return Session.Parse(JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        auth_mode = "chatgpt",
+        tokens = new
+        {
+            id_token = $"test.{payload}.test",
+            account_id = "shared",
+            access_token = $"fake-{revision}",
+            refresh_token = "fake-refresh"
+        }
+    }));
+}
+
+var root = Directory.CreateTempSubdirectory("prism-check-").FullName;
+try
+{
+    var home = Path.Combine(root, "home");
+    var auth = Path.Combine(home, "auth.json");
+    var storage = Path.Combine(root, "store");
+    var store = new Store(home, storage, new TestProtection());
+    var first = Fixture("alpha");
+    var fresh = Fixture("alpha", "fresh");
+    var second = Fixture("beta");
+    var client = new Codex(home, () => [new(Environment.ProcessPath!, true), new(Environment.ProcessPath!, false)]);
+    static string Touch(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "");
+        return path;
+    }
+    var package = Path.Combine(root, "WindowsApps", "OpenAI.Codex");
+    var local = Path.Combine(root, "Local");
+    var programs = Path.Combine(root, "Program Files");
+    var bin = Path.Combine(root, "bin");
+    var winCli = Touch(Path.Combine(bin, "codex.exe"));
+    var gui = Path.Combine(package, "app");
+    Touch(Path.Combine(gui, "Codex.exe"));
+    Touch(Path.Combine(gui, "resources", "app.asar"));
+    var msix = Touch(Path.Combine(gui, "resources", "codex.exe"));
+    var relocated = Touch(Path.Combine(local, "OpenAI", "Codex", "bin", "abcde01234", "codex.exe"));
+    var windows = RuntimeLocator.WindowsDesktop([package], local, programs);
+    var candidates = RuntimeLocator.Candidates(windows, [gui, bin], true).ToArray();
+    Check(candidates.SequenceEqual([new CodexBinary(msix, true), new(relocated, true), new(winCli, false)]),
+        "Store Desktop before CLI, skip GUI executable");
+    var uninstalled = RuntimeLocator.WindowsDesktop([], local, programs);
+    Check(RuntimeLocator.Candidates(uninstalled, [bin], true).Single() == new CodexBinary(winCli, false),
+        "ignore stale Store binaries after uninstall");
+    var standalone = Touch(Path.Combine(local, "Programs", "Codex", "resources", "codex.exe"));
+    Check(RuntimeLocator.Candidates(uninstalled, [], true).Single() == new CodexBinary(standalone, true),
+        "standalone Windows desktop without CLI");
+    var linuxCli = Touch(Path.Combine(root, "linux-bin", "codex"));
+    var linux = RuntimeLocator.LinuxDesktop([Path.Combine(root, "opt")]);
+    var linuxDesktop = Touch(Path.Combine(root, "opt", "codex-desktop", "resources", "codex"));
+    Check(RuntimeLocator.Candidates(linux, [], false, linuxCli).First() == new CodexBinary(linuxDesktop, true),
+        "Linux Desktop takes priority over configured CLI");
+    File.Delete(linuxDesktop);
+    Check(RuntimeLocator.Candidates(linux, ["relative", Path.GetDirectoryName(linuxCli)!], false).Single() ==
+        new CodexBinary(linuxCli, false), "Linux CLI fallback");
+    var empty = Directory.CreateDirectory(Path.Combine(root, "read-only")).FullName;
+    var readOnly = new Codex(empty, () => [new(Environment.ProcessPath!, true)]);
+    var current = await readOnly.ReadCurrent(default);
+    Check(readOnly.Source == "Codex Desktop" && current.Profile?.Email == "beta@example.com" &&
+        current.Limits?.Hours?.Remaining == 64 && !File.Exists(Path.Combine(empty, "auth.json")),
+        "read-only Desktop account and limits without exporting login");
+    var fallback = new Codex(empty, () => [new(Path.Combine(root, "gone"), true), new(Environment.ProcessPath!, false)]);
+    await fallback.Check();
+    Check(fallback.Source == "Codex CLI", "fallback when Desktop cannot start");
+    await Reject(() => new Codex(empty, () => []).Check(), "no runtime installed");
+    await Reject(() => client.Limits(Fixture("alpha", "expired"), default), "Desktop auth failure");
+    Check(client.Source == "Codex Desktop", "keep Desktop on rejected request");
+    Check(first.Profile.Id != second.Profile.Id && first.Profile.Id == fresh.Profile.Id, "stable IDs within one workspace");
+    store.Import(second);
+    var vault = File.ReadAllBytes(Path.Combine(storage, "profiles.bin"));
+    Check(!Encoding.UTF8.GetString(vault).Contains("fake-refresh"), "protected vault");
+    await Reject(() => store.Switch(second.Profile.Id, _ => throw new PrismException("fail")), "failed first activation");
+    Check(!File.Exists(auth), "failed first activation removed staged auth");
+    File.WriteAllBytes(auth, first.Data);
+    var initial = store.Snapshot();
+    Check(initial.Active?.Profile.Id == first.Profile.Id && initial.Profiles.Count == 1,
+        "show Desktop file login without saving it");
+    var lastWrite = store.AuthModified;
+    store.Import();
+    File.WriteAllBytes(auth, fresh.Data);
+    File.SetLastWriteTimeUtc(auth, lastWrite.AddSeconds(5));
+    Check(store.AuthModified != lastWrite && store.Snapshot().Active!.Data.SequenceEqual(fresh.Data),
+        "detect externally refreshed login");
+    await Reject(() => store.Switch(second.Profile.Id, _ => throw new PrismException("fail")), "verification rejection");
+    Check(File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "rollback restores current bytes");
+    await store.Switch(second.Profile.Id, client.Verify);
+    var snapshot = store.Snapshot();
+    Check(snapshot.Active?.Profile.Id == second.Profile.Id && snapshot.Profiles.Any(s => s.Data.SequenceEqual(fresh.Data)),
+        "verified switch preserves latest credentials");
+    await Reject(() => Task.Run(() => store.Remove(second.Profile.Id)), "active profile cannot be deleted");
+    await Reject(() => store.Switch(first.Profile.Id, _ =>
+    {
+        File.WriteAllBytes(auth, second.Data);
+        throw new PrismException("fail");
+    }), "external replacement detected");
+    Check(File.ReadAllBytes(auth).SequenceEqual(second.Data), "external write preserved");
+    var login = await client.Login(default, url => Check(url.Host == "auth.openai.com", "browser URL validated"));
+    Check(login.Profile.Id == first.Profile.Id && File.ReadAllBytes(auth).SequenceEqual(second.Data),
+        "isolated browser login");
+    var limits = await client.Limits(second, default);
+    Check(limits.Hours?.Remaining == 64 && limits.Week?.Remaining == 0 &&
+          limits.Hours.Reset == DateTimeOffset.FromUnixTimeSeconds(1800000000) && limits.Plan == "free",
+          "limits and confirmed free status");
+    await Reject(() => client.Limits(Fixture("alpha", "expired"), default), "read-only usage refuses token renewal");
+    var missing = Usage.Parse(JsonNode.Parse("""{"rateLimits":{"planType":"unknown","primary":{"windowDurationMins":300,"usedPercent":2}}}""")!);
+    Check(missing.Week == null && missing.Plan == null && missing.Hours is { Reset: null }, "missing values remain unknown");
+    store.Remove(first.Profile.Id);
+    Check(store.Snapshot().Profiles.Count == 1, "remove inactive profile");
+    await Reject(() => Task.Run(() => Files.Replace(auth, first.Data, second.Data)), "stale write refused");
+    if (!OperatingSystem.IsWindows())
+    {
+        var link = Path.Combine(root, "link");
+        File.CreateSymbolicLink(link, auth);
+        await Reject(() => Task.Run(() => Files.Read(link)), "symlink refused");
+    }
+    if (args.Contains("--live-runtime"))
+    {
+        var isolated = Directory.CreateDirectory(Path.Combine(root, "empty")).FullName;
+        var live = new Codex(isolated);
+        await live.Check();
+        var result = await live.ReadCurrent(default);
+        Check(result.Profile == null && !File.Exists(Path.Combine(isolated, "auth.json")),
+            $"real {live.Source} config and empty login in an isolated home");
+    }
+    if (OperatingSystem.IsWindows() || args.Contains("--keyring"))
+    {
+        var sealedData = new SystemProtection().Seal(first.Data);
+        Check(new SystemProtection().Open(sealedData).SequenceEqual(first.Data), "OS protection round trip");
+    }
+}
+finally { Directory.Delete(root, true); }
+
+static void Server()
+{
+    var mode = Environment.GetCommandLineArgs();
+    var folder = Environment.GetEnvironmentVariable("CODEX_HOME")!;
+    var expired = false;
+    static void Send(object message) => Console.WriteLine(JsonSerializer.Serialize(message));
+    while (Console.ReadLine() is string line)
+    {
+        var request = JsonNode.Parse(line)!;
+        var id = request["id"]?.GetValue<int>();
+        var method = request["method"].Text();
+        var p = request["params"];
+        switch (method)
+        {
+            case "initialize": Send(new { id, result = new { } }); break;
+            case "config/read": Send(new { id, result = new { config = new { cli_auth_credentials_store = "file" } } }); break;
+            case "account/read": Send(new { id, result = new { account = new { type = "chatgpt", email = "beta@example.com" } } }); break;
+            case "account/login/start":
+                if (p?["type"].Text() == "chatgpt")
+                {
+                    if (!mode.Contains("cli_auth_credentials_store=\"file\"") || File.Exists(Path.Combine(folder, "auth.json"))) return;
+                    File.WriteAllBytes(Path.Combine(folder, "auth.json"), Fixture("alpha").Data);
+                    Send(new { method = "account/login/completed", @params = new { success = true, loginId = "test" } });
+                    Send(new { id, result = new { authUrl = "https://auth.openai.com/example", loginId = "test" } });
+                }
+                else
+                {
+                    if (!mode.Contains("cli_auth_credentials_store=\"ephemeral\"") || p?["refreshToken"] != null ||
+                        p?["chatgptAccountId"].Text() != "shared" || File.Exists(Path.Combine(folder, "auth.json"))) return;
+                    expired = p["accessToken"].Text() == "fake-expired";
+                    Send(new { id, result = new { type = "chatgptAuthTokens" } });
+                }
+                break;
+            case "account/rateLimits/read":
+                if (expired) Send(new { id, method = "account/chatgptAuthTokens/refresh" });
+                else Send(new
+                {
+                    id,
+                    result = new
+                    {
+                        rateLimitsByLimitId = new
+                        {
+                            codex = new
+                            {
+                                planType = "free",
+                                primary = new { windowDurationMins = 10080, usedPercent = 100 },
+                                secondary = new { windowDurationMins = 300, usedPercent = 36, resetsAt = 1800000000 }
+                            }
+                        }
+                    }
+                });
+                break;
+        }
+    }
+}
+
+internal sealed class TestProtection : IProtection
+{
+    private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
+    public byte[] Seal(byte[] data)
+    {
+        var bytes = new byte[data.Length + 28];
+        RandomNumberGenerator.Fill(bytes.AsSpan(0, 12));
+        using var aes = new AesGcm(key, 16);
+        aes.Encrypt(bytes.AsSpan(0, 12), data, bytes.AsSpan(28), bytes.AsSpan(12, 16));
+        return bytes;
+    }
+    public byte[] Open(byte[] data)
+    {
+        var plain = new byte[data.Length - 28];
+        using var aes = new AesGcm(key, 16);
+        aes.Decrypt(data.AsSpan(0, 12), data.AsSpan(28), data.AsSpan(12, 16), plain);
+        return plain;
+    }
+}
