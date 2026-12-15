@@ -4,34 +4,28 @@ import SwiftUI
 
 struct Dashboard: View {
     @ObservedObject var model: AppModel
-    let themeBlurred: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var revealed = false
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            accountsPage
-                .opacity(reduceMotion || revealed ? 1 : 0)
-                .onAppear {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { revealed = true }
-                }
+            accountsPage.focusEntrance()
             if let operation = model.operation {
                 statusBanner(operation)
                     .padding(24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .focus))
             } else if let notice = model.notice {
                 noticeBanner(notice)
                     .padding(24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .focus))
             }
         }
-        .background {
-            WindowBackground().animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: scheme)
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.operation != nil)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: model.notice?.id)
+        .foregroundStyle(Palette.accent(scheme))
+        .background { WindowBackground() }
+        .animation(reduceMotion ? nil : Motion.theme, value: scheme)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.30), value: model.operation != nil)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.30), value: model.notice?.id)
         .task { await model.refresh() }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.monitorUsage() }
@@ -39,7 +33,7 @@ struct Dashboard: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refresh() }
         }
-        .sheet(item: $model.confirmation) { action in confirmationSheet(action) }
+        .sheet(item: $model.confirmation) { action in confirmationSheet(action).focusEntrance() }
     }
 
     private var accountsPage: some View {
@@ -79,6 +73,7 @@ struct Dashboard: View {
                 .disabled(model.operation != nil)
             }
             .frame(height: 36)
+            .themeBlur(scheme, radius: reduceMotion ? 0 : 1.2)
 
             VStack(alignment: .leading, spacing: 16) {
                 activeCard
@@ -111,7 +106,7 @@ struct Dashboard: View {
                     }
                 }
             }
-            .blur(radius: themeBlurred ? 9 : 0)
+            .themeBlur(scheme, radius: reduceMotion ? 0 : 4.5)
         }
         .padding(.horizontal, 24)
         .padding(.top, 12)
@@ -254,6 +249,7 @@ private struct ThemePicker: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(selected ? Palette.accent(scheme) : hovered == theme ? .primary : .secondary)
                         .scaleEffect(reduceMotion ? 1 : selected ? 1.09 : hovered == theme ? 1.05 : 1)
+                        .focusChange(hovered == theme, radius: 0.7, duration: 0.14)
                         .frame(width: width, height: 29)
                         .contentShape(Rectangle())
                 }
@@ -271,6 +267,7 @@ private struct ThemePicker: View {
             GlassSurface(radius: 16, intensity: 0.55)
                 .frame(width: width)
                 .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+                .focusChange(selection, radius: 1.6, duration: 0.24)
                 .offset(x: indicatorOffset)
                 .allowsHitTesting(false)
         }
@@ -286,6 +283,7 @@ private struct ThemeButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .focusChange(configuration.isPressed, radius: 0.8, duration: 0.14)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.87 : 1)
             .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72),
                        value: configuration.isPressed)
@@ -357,8 +355,9 @@ private struct AccountRow: View {
                 .fill(ink.opacity(hovering ? 0.10 : active ? 0.075 : 0.035))
                 .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(ink.opacity(0.10)) }
         }
+        .focusChange(hovering, radius: 0.65, duration: 0.20)
         .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: hovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.19), value: hovering)
     }
 }
 
@@ -427,8 +426,9 @@ private struct LimitMeter: View {
             }
             .font(.system(size: expanded ? 13 : 11, weight: .semibold))
             ProgressView(value: (window?.remainingPercent ?? 0) / 100)
+                .focusChange(window?.remainingPercent, radius: 1.1, duration: 0.28)
                 .progressViewStyle(LimitBar(color: meterColor, expanded: expanded))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.34), value: window?.remainingPercent)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.40), value: window?.remainingPercent)
             HStack(spacing: 4) {
                 Image(systemName: "clock.arrow.circlepath")
                 if let reset = reset {
@@ -454,7 +454,7 @@ private struct LimitBar: ProgressViewStyle {
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.secondary.opacity(0.18))
-                Capsule().fill(color.gradient).frame(width: geometry.size.width * (configuration.fractionCompleted ?? 0))
+                Capsule().fill(color).frame(width: geometry.size.width * (configuration.fractionCompleted ?? 0))
             }
         }
         .frame(height: expanded ? 6 : 4)

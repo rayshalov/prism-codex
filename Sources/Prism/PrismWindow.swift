@@ -5,62 +5,37 @@ struct PrismWindow: View {
     @ObservedObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var systemScheme: ColorScheme
-    @State private var displayedScheme: ColorScheme
-    @State private var transitioning = false
-
-    private struct ThemeRequest: Equatable {
-        let scheme: ColorScheme
-        let reduceMotion: Bool
-    }
+    @State private var titleBarScheme: ColorScheme
 
     @MainActor
     init(model: AppModel) {
         self.model = model
         let systemScheme = Self.scheme(for: NSApplication.shared.effectiveAppearance)
         _systemScheme = State(initialValue: systemScheme)
-        _displayedScheme = State(initialValue: model.theme.scheme ?? systemScheme)
+        _titleBarScheme = State(initialValue: model.theme.scheme ?? systemScheme)
     }
 
     var body: some View {
-        let request = ThemeRequest(scheme: model.theme.scheme ?? systemScheme, reduceMotion: reduceMotion)
-        Dashboard(model: model, themeBlurred: transitioning && !reduceMotion)
-            .preferredColorScheme(displayedScheme)
+        let scheme = model.theme.scheme ?? systemScheme
+        Dashboard(model: model)
+            .environment(\.colorScheme, scheme)
+            .preferredColorScheme(reduceMotion ? scheme : titleBarScheme)
+            .task(id: scheme) {
+                guard titleBarScheme != scheme else { return }
+                // AppKit switches the native title bar in one step. Match it to the midpoint.
+                if !reduceMotion {
+                    do { try await Task.sleep(for: .seconds(Motion.themeDuration / 2)) }
+                    catch { return }
+                }
+                if !Task.isCancelled { titleBarScheme = scheme }
+            }
             .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance)
                 .map(Self.scheme(for:)).removeDuplicates()) { scheme in
                 if systemScheme != scheme { systemScheme = scheme }
             }
-            .task(id: request) { await apply(request) }
     }
 
     private static func scheme(for appearance: NSAppearance) -> ColorScheme {
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
-    }
-
-    @MainActor
-    private func apply(_ request: ThemeRequest) async {
-        guard !Task.isCancelled else { return }
-        if request.reduceMotion {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                displayedScheme = request.scheme
-                transitioning = false
-            }
-            return
-        }
-
-        do {
-            if displayedScheme != request.scheme {
-                withAnimation(.easeInOut(duration: 0.14)) { transitioning = true }
-                try await Task.sleep(for: .milliseconds(150))
-                try Task.checkCancellation()
-                displayedScheme = request.scheme
-                try await Task.sleep(for: .milliseconds(80))
-            }
-            try Task.checkCancellation()
-            withAnimation(.easeOut(duration: 0.22)) { transitioning = false }
-        } catch {
-            // A newer request owns the transition.
-        }
     }
 }

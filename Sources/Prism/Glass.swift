@@ -93,7 +93,8 @@ struct GlassButton: ButtonStyle {
                     .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(0.12)) }
             }
             .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.46)
+            .focusChange(configuration.isPressed, radius: 0.8, duration: 0.18)
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .spring(response: 0.23, dampingFraction: 0.69), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .spring(response: 0.27, dampingFraction: 0.69), value: configuration.isPressed)
     }
 }

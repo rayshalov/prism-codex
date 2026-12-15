@@ -38,7 +38,8 @@ struct Horizon: View {
             ground.opacity(0.94)
             GeometryReader { proxy in
                 let width = proxy.size.width
-                LinearGradient(colors: [sky, sky.opacity(0.85), .clear], startPoint: .top, endPoint: .bottom)
+                sky.mask(LinearGradient(colors: [.white, .white.opacity(0.85), .clear],
+                                        startPoint: .top, endPoint: .bottom))
                     .frame(height: 212)
                 ForEach([-1, 1], id: \.self) { sign in
                     Ellipse().fill(ground)
@@ -70,6 +71,13 @@ struct ChatGPTMark: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        (scheme == .dark ? Color.white : Palette.coal)
+            .mask(knot)
+            .frame(width: 32, height: 32)
+            .accessibilityLabel("ChatGPT")
+    }
+
+    private var knot: some View {
         Canvas { context, size in
             context.translateBy(x: size.width / 2, y: size.height / 2)
             let scale = min(size.width, size.height) / 58
@@ -82,15 +90,12 @@ struct ChatGPTMark: View {
             strand.addLine(to: CGPoint(x: -16, y: -14))
             strand.addArc(center: CGPoint(x: -3, y: -14), radius: 13,
                           startAngle: .degrees(180), endAngle: .degrees(321), clockwise: false)
-            let ink = scheme == .dark ? Color.white : Palette.coal
             for _ in 0..<6 {
-                context.stroke(strand, with: .color(ink.opacity(0.92)),
+                context.stroke(strand, with: .color(.white.opacity(0.92)),
                                style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
                 context.rotate(by: .degrees(60))
             }
         }
-        .frame(width: 32, height: 32)
-        .accessibilityLabel("ChatGPT")
     }
 }
 
@@ -139,9 +144,10 @@ struct PrismWordmark: View {
                         .applying(CGAffineTransform(scaleX: scale, y: proxy.size.height / 80))
                         .stroke(ink, style: StrokeStyle(lineWidth: 16 * scale, lineJoin: .round))
                         .opacity(selected ? 1 : 0.87)
+                        .focusChange(selected, radius: 1.6, duration: 0.27)
                         .scaleEffect(x: 1, y: raised ? 1.08 : 1)
                         .offset(y: raised ? -6 : 0)
-                        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.72), value: selected)
+                        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.72), value: selected)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
