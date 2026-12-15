@@ -40,6 +40,16 @@ static void Check(bool success, string name)
     Console.WriteLine($"PASS {name}");
 }
 
+Check(PrismMark.Hit(86,219) == 1 && PrismMark.Hit(87,219) == 2 &&
+      PrismMark.Hit(108,219) == 2 && PrismMark.Hit(109,219) == 3, "I has its own full hover zone");
+Check(PrismMark.Hit(-1,219) == -1 && PrismMark.Hit(219,219) == -1 &&
+      PrismMark.Hit(278,624) == 2, "wordmark hover scales and clears outside bounds");
+Check(Motion.Focus(0) == 0 && Motion.Focus(1) == 1 &&
+      Enumerable.Range(0,100).All(i => Motion.Focus(i/100d) <= Motion.Focus((i+1)/100d)),
+      "focus phase advances monotonically");
+Check(Motion.Spring(0,.38,.72) == 0 && Math.Abs(Motion.Spring(.61,.38,.72)-1) < .002,
+      "letter spring settles");
+
 static async Task Reject(Func<Task> action, string name)
 {
     try { await action(); }

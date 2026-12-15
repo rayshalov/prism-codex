@@ -32,10 +32,11 @@ internal sealed partial class Dashboard : Window
     {
         this.preview = preview;
         Title = preview ? "Prism · Демонстрация" : "Prism";
-        Width = 940;
-        Height = 640;
-        MinWidth = 830;
-        MinHeight = 560;
+        Width = 915;
+        Height = 625;
+        CanResize = false;
+        CanMaximize = false;
+        TransparencyLevelHint = [WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.Blur];
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://Prism/Prism.ico")));
         if (preview)
@@ -52,7 +53,7 @@ internal sealed partial class Dashboard : Window
             limits["lab"] = new(new(91, now.AddHours(4)), new(47, now.AddDays(6)), "free");
         }
         ActualThemeVariantChanged += (_, _) => RenderPage(changeTheme: true);
-        Opened += (_, _) => { RenderPage(); if (!preview) { Refresh(); timer.Start(); } };
+        Opened += (_, _) => { RenderPage(); if (!preview) { Refresh(); timer.Start(); } Motion.Entrance(this); };
         Activated += (_, _) =>
         {
             if (preview || !timer.IsEnabled || lastAuth == null || store.AuthModified == lastAuth) return;
@@ -89,37 +90,41 @@ internal sealed partial class Dashboard : Window
 
     private Control Header()
     {
-        var brand = Stack(9, true);
-        brand.Children.Add(new Knot(Ink) { Width = 34, Height = 34 });
+        var brand = Stack(10, true);
+        brand.Children.Add(new Knot(Dark ? Brushes.White : Ink) { Width = 32, Height = 32 });
         brand.Children.Add(Text("CODEX", 16, true));
         if (preview) brand.Children.Add(Text("Демонстрация", 12, false, Muted));
-        var tools = Stack(7, true);
-        var selector = Stack(2, true);
-        foreach (var (symbol, theme, hint) in new[] {
-            ("◐",ThemeVariant.Default,"Системная"), ("☀",ThemeVariant.Light,"Светлая"), ("☾",ThemeVariant.Dark,"Тёмная") })
-        {
-            var item = ActionButton(symbol, () => SelectTheme(theme));
-            item.Width = 32;
-            item.Height = 30;
-            item.FontSize = 17;
-            item.Padding = new Thickness(0);
-            item.CornerRadius = new CornerRadius(16);
-            item.BorderThickness = new Thickness(0);
-            if ((Application.Current!.RequestedThemeVariant ?? ThemeVariant.Default) != theme) item.Background = Brushes.Transparent;
-            ToolTip.SetTip(item, hint);
-            selector.Children.Add(item);
-        }
-        tools.Children.Add(new Border { Background = Tint, Child = selector, Padding = new Thickness(3), CornerRadius = new CornerRadius(19) });
+        var tools = Stack(10, true);
         var refresh = ActionButton("↻", Refresh);
+        refresh.Content = new Avalonia.Controls.Shapes.Path { Data = StreamGeometry.Parse("M12 5 A6 6 0 1 0 13 10 M12 1 V5 H8"), Width = 15, Height = 15, Stroke = Ink, StrokeThickness = 1.65, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round };
         refresh.FontSize = 18;
+        refresh.Width = refresh.Height = 35;
+        refresh.Padding = new Thickness(0);
         refresh.IsEnabled = operation == null;
         ToolTip.SetTip(refresh, "Обновить аккаунты, тарифы и лимиты");
         tools.Children.Add(refresh);
-        var add = ActionButton("Добавить   ↗", () => Run("Вход в браузере…", async token =>
+        var add = ActionButton("Добавить", () => Run("Вход в браузере…", async token =>
         {
             await runtime.Check();
             store.Import(await runtime.Login(token));
         }, isLogin: true), true);
+        add.Width = 114;
+        add.Height = 35;
+        add.Padding = new Thickness(9, 0, 4, 0);
+        Avalonia.Automation.AutomationProperties.SetName(add, "Добавить");
+        var label = Stack(10, true);
+        label.Children.Add(Text("Добавить", 13, true, Paper));
+        var arrow = new Avalonia.Controls.Shapes.Path { Data = StreamGeometry.Parse("M2 11 L11 2 M3 2 H11 V10"), Width = 13, Height = 13, Stroke = Ink, StrokeThickness = 1.8, StrokeLineCap = PenLineCap.Round, StrokeJoin = PenLineJoin.Round, VerticalAlignment = VerticalAlignment.Center };
+        arrow.HorizontalAlignment = HorizontalAlignment.Center;
+        label.Children.Add(new Border
+        {
+            Background = Paper,
+            Width = 25,
+            Height = 25,
+            CornerRadius = new CornerRadius(3),
+            Child = arrow
+        });
+        add.Content = label;
         add.IsEnabled = operation == null;
         tools.Children.Add(add);
         return Row("*,Auto", brand, tools);
@@ -127,7 +132,7 @@ internal sealed partial class Dashboard : Window
 
     private Control Hero()
     {
-        var panel = Stack(14);
+        var panel = Stack(19); panel.Margin = new Thickness(4, 0);
         var left = active != null ? Identity(active, true) : Text(unsupported ? "Другой режим входа Codex" : "Вход не обнаружен", 20, true);
         var save = ActionButton("Сохранить вход", () => Run("Сохраняю вход…", async _ =>
         {
@@ -137,38 +142,59 @@ internal sealed partial class Dashboard : Window
         save.IsVisible = !readOnly && active != null && profiles.All(p => p.Id != active.Id);
         save.IsEnabled = operation == null;
         save.Margin = new Thickness(16, 0, 20, 0);
-        panel.Children.Add(Row("*,Auto,Auto", left, save, Wordmark()));
+        panel.Children.Add(Row("*,Auto,Auto", left, save, new PrismMark(Dark)));
         if (active != null) panel.Children.Add(Meters(active, true));
         return panel;
     }
 
-    private Control Slot(Profile p)
+    private static IBrush AvatarBrush(string id)
+    {
+        byte[] shades = [97, 74, 84, 112];
+        var shade = shades[System.Text.Encoding.UTF8.GetBytes(id).Aggregate(0, (hash, b) => (hash * 31 + b) % 4)];
+        return new LinearGradientBrush
+        {
+            StartPoint = RelativePoint.TopLeft,
+            EndPoint = RelativePoint.BottomRight,
+            GradientStops = { new(Color.FromRgb(shade, shade, shade), 0), new(Color.Parse("#292929"), 1) }
+        };
+    }
+
+    private Border Avatar(Profile p, int size)
     {
         var initials = string.Concat(p.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2)
             .Select(word => System.Globalization.StringInfo.GetNextTextElement(word))).ToUpperInvariant();
         var avatar = new Border
         {
-            Background = Paint("#404040"),
-            BorderBrush = Paint("#777777"),
+            Background = AvatarBrush(p.Id),
+            BorderBrush = Paint(Dark ? "#38FFFFFF" : "#78FFFFFF"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(20),
-            Width = 38,
-            Height = 38,
+            CornerRadius = new CornerRadius(size / 2.0),
+            Width = size,
+            Height = size,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Child = Text(initials, 12, true, Brushes.White)
+            Child = Text(initials, size * .31, true, Brushes.White)
         };
         avatar.Child!.HorizontalAlignment = HorizontalAlignment.Center;
+        return avatar;
+    }
+
+    private Control Slot(Profile p)
+    {
+        var avatar = Avatar(p, 38);
         var current = p.Id == active?.Id;
         var actions = Stack(6, true);
-        if (current) actions.Children.Add(Text("✓  Активен", 13, true));
+        if (current) actions.Children.Add(Text("✓  Активен", 12, true));
         else
         {
             var select = ActionButton("Выбрать", () => Confirm(p, false));
+            select.Width = 91;
+            select.Height = 31;
+            select.FontSize = 12;
             select.IsEnabled = !readOnly;
             actions.Children.Add(select);
             var remove = ActionButton("⋯", () => Confirm(p, true));
-            remove.Padding = new Thickness(5, 0);
+            remove.Width = 22; remove.Padding = new Thickness(0); remove.Background = Brushes.Transparent; remove.BorderThickness = new Thickness(0);
             ToolTip.SetTip(remove, "Удалить сохранённый вход");
             actions.Children.Add(remove);
         }
@@ -179,25 +205,32 @@ internal sealed partial class Dashboard : Window
             CornerRadius = new CornerRadius(5),
             BorderBrush = Tint,
             BorderThickness = new Thickness(1),
-            Child = Row("49,*,16,285,22,126", avatar, Identity(p, false), new Border(), Meters(p, false), new Border(), actions)
+            Child = Row("50,*,12,284,12,125", avatar, Identity(p, false), new Border(), Meters(p, false), new Border(), actions)
         };
         slot.Classes.Add("slot");
         var background = new SolidColorBrush(Dark ? Colors.White : Colors.Black, current ? 0.075 : 0.035);
         slot.Background = background;
-        slot.PointerEntered += (_, _) => slot.Background = Tint;
-        slot.PointerExited += (_, _) => slot.Background = background;
+        var hover = new Motion.Track(slot);
+        var normal = background.Opacity;
+        void Hover(double v) => background.Opacity = normal + (.10 - normal) * v;
+        slot.PointerEntered += (_, _) => hover.Play(1, .20, .65, Hover);
+        slot.PointerExited += (_, _) => hover.Play(0, .20, .65, Hover);
         return slot;
     }
 
     private void RenderPage(bool changeTheme = false)
     {
-        var grid = new Grid { RowDefinitions = new RowDefinitions("44,177,40,*,32"), Margin = new Thickness(24, 12, 24, 8) };
+        var grid = new Grid { RowDefinitions = new RowDefinitions("36,190,43,*,28"), Margin = new Thickness(24, 12, 24, 8) };
         void Add(int row, Control child) { Grid.SetRow(child, row); grid.Children.Add(child); }
         Add(0, Header());
         Add(1, Hero());
-        Add(2, Row("*,Auto", Text($"Сохранённые аккаунты   {profiles.Count}", 16, true),
+        var heading = Stack(8, true);
+        heading.Children.Add(Text("Сохранённые аккаунты", 16, true));
+        heading.Children.Add(Text(profiles.Count.ToString(), 12, false, Muted));
+        heading.Margin = new Thickness(4, 0);
+        Add(2, Row("*,Auto", heading,
             TransferButtons()));
-        var list = new StackPanel { Spacing = 9 };
+        var list = new StackPanel { Spacing = 10 };
         foreach (var p in profiles) list.Children.Add(Slot(p));
         if (profiles.Count == 0) list.Children.Add(Text(active == null || readOnly ? "Добавьте аккаунт через браузер." :
             "Сохраните текущий вход или добавьте аккаунт через браузер.", 13, false, Muted));
@@ -207,6 +240,16 @@ internal sealed partial class Dashboard : Window
         current.Loaded += (_, _) => current.Offset = offset;
         Add(3, scroll);
         var status = Text(message, 12, false, Muted);
+        if (message.Length > 0 && message != previousStatus && !Motion.Reduced)
+        {
+            status.Opacity = 0;
+            status.Loaded += (_, _) => new Motion.Track(status).Play(1, .30, 0, v =>
+            {
+                status.Opacity = v;
+                status.Effect = v >= 1 ? null : new BlurEffect { Radius = 4 * (1 - v) };
+            });
+        }
+        previousStatus = message;
         ToolTip.SetTip(status, message);
         var cancel = ActionButton("Отменить", () => operation?.Cancel());
         cancel.IsVisible = login || exportingHistory;
@@ -214,44 +257,55 @@ internal sealed partial class Dashboard : Window
         var source = Text(runtime.Source ?? "", 11, false, Muted);
         source.IsVisible = !cancel.IsVisible;
         Add(4, Row("*,Auto,Auto", status, cancel, source));
-        Background = Paper;
-        var previous = page;
-        var layer = new Grid { Background = Paper, Children = { new Horizon(Dark) { IsHitTestVisible = false }, grid } };
+        Background = ActualTransparencyLevel == WindowTransparencyLevel.None ? Paper : Brushes.Transparent;
+        var layer = new Grid { Children = { new Horizon(Dark) { IsHitTestVisible = false }, grid } };
+        if (Content == null) Content = new Grid { Children = { pages, ThemePicker() } };
+        updateSelector?.Invoke();
         fade?.Stop();
-        fade = null;
-        page = layer;
-        Content = layer;
-        if (changeTheme && previous != null && IsVisible)
+        double start = 0;
+        if (pages.Children.Count == 2)
         {
-            // Keep the previous page visible while the new palette comes into focus.
-            if (previous.Parent is Grid parent) parent.Children.Remove(previous);
-            previous.IsHitTestVisible = false;
-            var overlay = new Grid { Children = { previous } };
-            layer.Children.Add(overlay);
-            var clock = Stopwatch.StartNew();
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-            fade = timer;
-            Activated += (_, _) =>
-        {
-            if (preview || !timer.IsEnabled || lastAuth == null || store.AuthModified == lastAuth) return;
-            if (operation == null) Refresh();
-            else pendingRefresh = true;
-        };
-            timer.Tick += (_, _) =>
-                {
-                    var t = Math.Min(1, clock.Elapsed.TotalMilliseconds / 680);
-                    var mix = (1 - Math.Cos(Math.PI * t)) / 2;
-                    overlay.Opacity = 1 - mix;
-                    layer.Effect = new BlurEffect { Radius = 4.5 * Math.Sin(Math.PI * mix) };
-                    if (t < 1) return;
-                    timer.Stop();
-                    layer.Children.Remove(overlay);
-                    layer.Effect = null;
-                    fade = null;
-                };
-            timer.Start();
+            // The outgoing palette is still visible if the user reversed the transition.
+            start = changeTheme ? 1 - themePhase : themePhase;
+            pages.Children.RemoveAt(changeTheme ? 0 : 1);
+            page = (Grid)pages.Children[0];
         }
+        var previous = page;
+        page = layer;
+        if (previous == null || (!changeTheme && start == 0) || !IsVisible || Motion.Reduced)
+        {
+            pages.Children.Clear();
+            pages.Children.Add(layer);
+            return;
+        }
+        previous.IsHitTestVisible = false;
+        pages.Children.Insert(0, layer);
+        var clock = Stopwatch.StartNew();
+        var ticker = fade = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        void Frame()
+        {
+            themePhase = Math.Min(1, start + clock.Elapsed.TotalSeconds / .68);
+            double mix = (1 - Math.Cos(Math.PI * themePhase)) / 2;
+            previous.Opacity = 1 - mix;
+            double pulse = Math.Sin(Math.PI * mix);
+            foreach (Grid palette in pages.Children)
+            {
+                foreach (var child in ((Grid)palette.Children[1]).Children)
+                    child.Effect = themePhase >= 1 ? null : new BlurEffect { Radius = (Grid.GetRow(child) == 0 ? 1.2 : 4.5) * pulse };
+            }
+            if (themePhase < 1) return;
+            ticker.Stop();
+            pages.Children.Remove(previous);
+            fade = null;
+        }
+        ticker.Tick += (_, _) => Frame();
+        ticker.Start();
+        Frame();
     }
+
+    private readonly Grid pages = new();
+    private double themePhase;
+    private string previousStatus = "";
 
     private async void Confirm(Profile p, bool remove)
     {
@@ -259,15 +313,16 @@ internal sealed partial class Dashboard : Window
         timer.Stop();
         var dialog = new Window
         {
-            Width = 460,
-            Height = 250,
+            Width = 410,
+            Height = 285,
             CanResize = false,
             Background = Paper,
             Title = "Prism",
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
-        var body = Stack(14);
-        body.Margin = new Thickness(24);
+        var body = Stack(13);
+        body.Children.Add(Avatar(p, 46));
+        body.Margin = new Thickness(23);
         body.Children.Add(Text(remove ? "Удалить сохранённый вход?" : "Переключить аккаунт?", 21, true));
         body.Children.Add(Text(p.Email ?? p.Name, 14, true));
         var info = Text(remove ? "В этот аккаунт можно будет войти заново через браузер." :
@@ -281,6 +336,7 @@ internal sealed partial class Dashboard : Window
         buttons.Children.Add(ActionButton(remove ? "Удалить" : "Переключить", () => dialog.Close(true), true));
         body.Children.Add(buttons);
         dialog.Content = body;
+        dialog.Opened += (_, _) => Motion.Entrance(dialog);
         var confirmed = await dialog.ShowDialog<bool>(this);
         if (!preview) timer.Start();
         if (!confirmed) return;

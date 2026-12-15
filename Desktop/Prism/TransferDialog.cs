@@ -14,29 +14,28 @@ internal sealed partial class Dashboard
     {
         var tools = Stack(8, true);
         var history = ActionButton("История  ▾", () => { });
-        var menu = new MenuFlyout();
-        foreach (var export in new[] { true, false })
-        {
-            var item = new MenuItem { Header = export ? "Экспорт чатов и проектов…" : "Импорт чатов и проектов…" };
-            item.Click += (_, _) => ChooseTransfer(export, true);
-            menu.Items.Add(item);
-        }
+        var menu = new HistoryMenu();
+        menu.Add("Экспорт чатов и проектов…", () => ChooseTransfer(true, true));
+        menu.Add("Импорт чатов и проектов…", () => ChooseTransfer(false, true));
         history.Flyout = menu;
-        history.Height = 27;
-        history.FontSize = 12;
+        history.Height = 26;
+        history.FontSize = 11;
         history.IsEnabled = !preview && operation == null;
         tools.Children.Add(history);
         foreach (var exporting in new[] { false, true })
         {
             var button = ActionButton(exporting ? "↑  Экспорт" : "↓  Импорт", () => ChooseTransfer(exporting));
-            button.Height = 27;
-            button.FontSize = 12;
+            button.Height = 26;
+            button.FontSize = 11;
             button.IsEnabled = !preview && operation == null && (!exporting || profiles.Count > 0);
             tools.Children.Add(button);
         }
-        var storage = Text(preview ? "Примеры" : OperatingSystem.IsWindows() ? "Windows DPAPI" : "Secret Service", 11, false, Muted);
-        storage.Margin = new Thickness(8, 0, 0, 0);
-        tools.Children.Add(storage);
+        if (preview || !OperatingSystem.IsWindows())
+        {
+            var storage = Text(preview ? "Примеры" : "Secret Service", 11, false, Muted);
+            storage.Margin = new Thickness(8, 0, 0, 0);
+            tools.Children.Add(storage);
+        }
         return tools;
     }
 
@@ -222,6 +221,7 @@ internal sealed partial class Dashboard
         body.Children.Add(buttons);
         dialog.Content = body;
         dialog.Opened += (_, _) => password.Focus();
+        dialog.Opened += (_, _) => Motion.Entrance(dialog);
         try { return await dialog.ShowDialog<TransferOptions?>(this); }
         finally { password.Text = repeat.Text = ""; }
     }
