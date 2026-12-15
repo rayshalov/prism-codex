@@ -119,6 +119,21 @@ final class AppModel: ObservableObject {
         catch { show(message(error), error: true) }
     }
 
+    func transfer(_ request: TransferRequest, password: String) {
+        guard let store = store else { return }
+        perform(request.exporting ? "Шифрую аккаунты…" : "Проверяю файл Prism…") {
+            if request.exporting {
+                let ids = request.profiles.map(\.id)
+                try await store.exportProfiles(ids: ids, to: request.url, password: password)
+                self.show("Файл зашифрован. Сохранено аккаунтов — \(ids.count).")
+            } else {
+                let result = try await store.importProfiles(from: request.url, password: password)
+                try await self.read(store)
+                self.show("Добавлено — \(result.added). Уже в Prism — \(result.skipped).")
+            }
+        }
+    }
+
     func saveActive() {
         perform("Сохраняю аккаунт…") {
             guard let store = self.store else {

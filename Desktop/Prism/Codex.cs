@@ -165,7 +165,7 @@ internal sealed class Rpc : IDisposable
     {
         await Request("initialize", new
         {
-            clientInfo = new { name = "prism_switch", version = "1.6.1" },
+            clientInfo = new { name = "prism_switch", version = "1.7.0" },
             capabilities = new { experimentalApi = experimental }
         });
         await Send(new { method = "initialized" });

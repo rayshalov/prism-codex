@@ -4,6 +4,7 @@ import SwiftUI
 
 struct Dashboard: View {
     @ObservedObject var model: AppModel
+    @State private var transfer: TransferRequest?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -33,6 +34,7 @@ struct Dashboard: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refresh() }
         }
+        .sheet(item: $transfer) { item in TransferSheet(model: model, request: item).focusEntrance() }
         .sheet(item: $model.confirmation) { action in confirmationSheet(action).focusEntrance() }
     }
 
@@ -83,6 +85,9 @@ struct Dashboard: View {
                     Text(String(model.profiles.count))
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                     Spacer()
+                    transferButton(exporting: false)
+                    transferButton(exporting: true)
+                    Divider().frame(height: 13).padding(.horizontal, 4)
                     Label("Связка ключей", systemImage: "lock")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
@@ -112,6 +117,18 @@ struct Dashboard: View {
         .padding(.top, 12)
         .padding(.bottom, 17)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func transferButton(exporting: Bool) -> some View {
+        Button {
+            transfer = TransferRequest.choose(exporting: exporting, profiles: model.profiles)
+        } label: {
+            Label(exporting ? "Экспорт" : "Импорт", systemImage: exporting ? "square.and.arrow.up" : "square.and.arrow.down")
+                .font(.system(size: 11, weight: .medium)).padding(.horizontal, 8).frame(height: 26)
+        }
+        .buttonStyle(GlassButton())
+        .disabled(model.preview || model.operation != nil || (exporting && model.profiles.isEmpty))
+        .help(exporting ? "Зашифровать сохранённые аккаунты" : "Открыть файл .prism")
     }
 
     private var activeCard: some View {

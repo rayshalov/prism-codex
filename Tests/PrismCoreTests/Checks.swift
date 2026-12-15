@@ -101,6 +101,74 @@ struct Checks {
                       snapshot.profiles.count == 2 && saved == rotatedAlex.data && mode == 0o600, "incorrect commit")
         }
 
+        let archive = root.appendingPathComponent("source.prism")
+        let phrase = "тестовый паролёк 🔒"
+        let ids = [alex.identity.id, dana.identity.id]
+        let otherSecrets = MemorySecrets()
+        let other = AccountStore(home: root.appendingPathComponent("clean"), root: root.appendingPathComponent("archive"),
+                                 secrets: otherSecrets)
+        try await record("encrypted export, unique salts, active login unchanged") {
+            do {
+                try await store.exportProfiles(ids: ids, to: archive, password: "short")
+                throw CheckFailure(label: "weak password accepted")
+            } catch PrismError.weakPassword {}
+            try await store.exportProfiles(ids: ids, to: archive, password: phrase)
+            let first = try Data(contentsOf: archive)
+            try await store.exportProfiles(ids: ids, to: archive, password: phrase)
+            let next = try Data(contentsOf: archive)
+            let original = try PrivateFile.read(auth)
+            try check(first != next && original == dana.data && first.range(of: Data("fixture-only".utf8)) == nil &&
+                      next.range(of: Data("example.com".utf8)) == nil, "export leaked data or reused salt")
+        }
+        try await record("invalid password and modified archive leave destination empty") {
+            do {
+                _ = try await other.importProfiles(from: archive, password: phrase + "!")
+                throw CheckFailure(label: "wrong password accepted")
+            } catch PrismError.invalidArchive {}
+            var bad = try Data(contentsOf: archive)
+            bad[35] ^= 1
+            let broken = root.appendingPathComponent("broken.prism")
+            try bad.write(to: broken)
+            do {
+                _ = try await other.importProfiles(from: broken, password: phrase)
+                throw CheckFailure(label: "modified file accepted")
+            } catch PrismError.invalidArchive {}
+            try check(try await other.snapshot().profiles.isEmpty, "changed on failed import")
+        }
+        try await record("rollback on second keychain conflict") {
+            try otherSecrets.save(dana.data, id: dana.identity.id)
+            do {
+                _ = try await other.importProfiles(from: archive, password: phrase)
+                throw CheckFailure(label: "unregistered keychain item overwritten")
+            } catch PrismError.changed {}
+            try check(try otherSecrets.load(alex.identity.id) == nil, "partial import")
+            try otherSecrets.remove(dana.identity.id)
+        }
+        try await record("encrypted import skips duplicates without changing active login") {
+            _ = try await other.save(alex)
+            let counts = try await other.importProfiles(from: archive, password: phrase.decomposedStringWithCanonicalMapping)
+            let again = try await other.importProfiles(from: archive, password: phrase)
+            let result = try await other.snapshot()
+            try check(counts == (1, 1) && again == (0, 2) && result.profiles.count == 2 && result.active == nil, "merge")
+            try check(try otherSecrets.load(alex.identity.id) == alex.data, "duplicate replaced local profile")
+        }
+        if CommandLine.arguments.contains("--interop") {
+            try await record("Swift to .NET to Swift with two synthetic accounts and a Unicode password") {
+                let output = root.appendingPathComponent("return.prism")
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                process.arguments = ["dotnet", "Desktop/Checks/bin/Release/net10.0/Checks.dll", "--interop", archive.path, output.path]
+                try process.run()
+                process.waitUntilExit()
+                try check(process.terminationStatus == 0, "desktop import failed")
+                let restored = AccountStore(home: root.appendingPathComponent("foreign"), root: root.appendingPathComponent("received"),
+                                             secrets: MemorySecrets())
+                let counts = try await restored.importProfiles(from: output, password: phrase)
+                let snapshot = try await restored.snapshot()
+                try check(counts == (2, 0) && Set(snapshot.profiles.map(\.id)) == Set(ids), "interop identities")
+            }
+        }
+
         try await record("verification failure restores original bytes") {
             do {
                 _ = try await store.activate(alex.identity.id) { _ in throw PrismError.verification }

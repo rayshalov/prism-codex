@@ -196,7 +196,7 @@ internal sealed partial class Dashboard : Window
         Add(0, Header());
         Add(1, Hero());
         Add(2, Row("*,Auto", Text($"Сохранённые аккаунты   {profiles.Count}", 16, true),
-            Text(preview ? "Примеры" : OperatingSystem.IsWindows() ? "Windows DPAPI" : "Secret Service", 11, false, Muted)));
+            TransferButtons()));
         var list = new StackPanel { Spacing = 9 };
         foreach (var p in profiles) list.Children.Add(Slot(p));
         if (profiles.Count == 0) list.Children.Add(Text(active == null || readOnly ? "Добавьте аккаунт через браузер." :
@@ -305,7 +305,7 @@ internal sealed partial class Dashboard : Window
 
     private void Refresh() => Run("Проверяю тарифы и лимиты…", _ => Task.CompletedTask);
 
-    private async void Run(string status, Func<CancellationToken, Task> action, bool isLogin = false, bool isSwitch = false)
+    private async void Run(string status, Func<CancellationToken, Task> action, bool isLogin = false, bool isSwitch = false, Func<string>? completion = null)
     {
         if (operation != null) return;
         if (preview) { message = "Демонстрация. Рабочие сессии не используются."; RenderPage(); return; }
@@ -369,9 +369,9 @@ internal sealed partial class Dashboard : Window
                 }
                 finally { pool.Release(); }
             }));
-            message = isSwitch ? "Вход переключён. Можно открыть Codex." : "";
-            if (readOnly) message = "Вход доступен только для просмотра. Для переключения нужен файловый режим Codex.";
-            if (warning != null) message = warning;
+            message = isSwitch ? "Вход переключён. Можно открыть Codex." : completion?.Invoke() ?? "";
+            if (readOnly && completion == null) message = "Вход доступен только для просмотра. Для переключения нужен файловый режим Codex.";
+            if (warning != null) message += " " + warning;
             else if (failures > 0) message += runtime.Source == null
                 ? " Не удалось запустить Codex Desktop или CLI."
                 : " Не все лимиты обновлены. Проверьте вход в Codex.";

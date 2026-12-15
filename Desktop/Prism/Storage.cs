@@ -211,6 +211,41 @@ internal sealed class Store(string home, string root, IProtection protection)
         catch (PrismException) { return (null, list, true); }
     }
 
+    internal void ExportProfiles(string[] ids, string path, string password)
+    {
+        if (!string.Equals(Path.GetExtension(path), ".prism", StringComparison.OrdinalIgnoreCase))
+            throw new PrismException("Выберите файл с расширением .prism.");
+        using var lease = Lock();
+        var saved = Load(Files.Read(vault, MaxVault)).ToDictionary(s => s.Profile.Id);
+        if (ids.Distinct().Count() != ids.Length || ids.Any(id => !saved.ContainsKey(id)))
+            throw new PrismException("Список аккаунтов изменился. Обновите окно.");
+        var current = CurrentSession();
+        var sessions = ids.Select(id => current?.Profile.Id == id ? current : saved[id]).ToArray();
+        var encrypted = Transfer.Seal(sessions, password);
+        Files.Replace(path, Files.Read(path, Transfer.MaxBytes), encrypted, Transfer.MaxBytes);
+    }
+
+    private Session? CurrentSession()
+    {
+        try { return Files.Read(auth) is byte[] data ? Session.Parse(data) : null; }
+        catch (PrismException) { return null; }
+    }
+
+    internal (int Added, int Skipped) ImportProfiles(string path, string password)
+    {
+        var file = Files.Read(path, Transfer.MaxBytes) ?? throw new PrismException("Файл Prism не найден.");
+        var incoming = Transfer.Open(file, password);
+        using var lease = Lock();
+        var original = Files.Read(vault, MaxVault);
+        var saved = Load(original);
+        var ids = saved.Select(s => s.Profile.Id).ToHashSet();
+        var current = CurrentSession();
+        var fresh = incoming.Where(s => !ids.Contains(s.Profile.Id))
+            .Select(s => s.Profile.Id == current?.Profile.Id ? current : s).ToList();
+        if (fresh.Count != 0) Save(original, [.. fresh, .. saved]);
+        return (fresh.Count, incoming.Length - fresh.Count);
+    }
+
     internal void Import(Session? session = null)
     {
         using var lease = Lock();

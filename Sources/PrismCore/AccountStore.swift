@@ -168,3 +168,56 @@ public actor AccountStore {
         return bytes
     }
 }
+
+extension AccountStore {
+    public func exportProfiles(ids: [String], to url: URL, password: String) throws {
+        guard url.pathExtension.lowercased() == "prism", Set(ids).count == ids.count else { throw PrismError.unsafeFile }
+        let lease = try Lease(at: lock)
+        defer { withExtendedLifetime(lease) {} }
+        let saved = Set(try readRegistry().profiles.map(\.id))
+        guard Set(ids).isSubset(of: saved) else { throw PrismError.changed }
+        let current = try PrivateFile.read(auth).flatMap { try? Credential($0) }
+        let sessions = try ids.map { id -> Credential in
+            if let current = current, current.identity.id == id { return current }
+            return try savedCredential(id)
+        }
+        let encrypted = try Transfer.seal(sessions, password: password)
+        let previous = try PrivateFile.read(url, limit: Transfer.maxBytes)
+        try PrivateFile.write(encrypted, to: url, replacing: previous, limit: Transfer.maxBytes)
+    }
+
+    public func importProfiles(from url: URL, password: String) throws -> (added: Int, skipped: Int) {
+        guard let file = try PrivateFile.read(url, limit: Transfer.maxBytes) else { throw PrismError.fileIO }
+        let sessions = try Transfer.open(file, password: password)
+        let lease = try Lease(at: lock)
+        defer { withExtendedLifetime(lease) {} }
+        let original = try readRegistry()
+        let existing = Set(original.profiles.map(\.id))
+        let current = try PrivateFile.read(auth).flatMap { try? Credential($0) }
+        let fresh = sessions.filter { !existing.contains($0.identity.id) }.map { item -> Credential in
+            if let current = current, current.identity.id == item.identity.id { return current }
+            return item
+        }
+        guard !fresh.isEmpty else { return (0, sessions.count) }
+        let now = Date()
+        let added = fresh.map { Profile(identity: $0.identity, savedAt: now) }
+        var written: [String] = []
+        do {
+            for item in fresh {
+                let id = item.identity.id
+                guard try secrets.load(id) == nil else { throw PrismError.changed }
+                try secrets.save(item.data, id: id)
+                written.append(id)
+            }
+            _ = try saveRegistry(added + original.profiles, replacing: original.bytes)
+        } catch {
+            var failed = false
+            for id in written {
+                do { try secrets.remove(id) } catch { failed = true }
+            }
+            if failed { throw PrismError.transferRollback }
+            throw error
+        }
+        return (fresh.count, sessions.count - fresh.count)
+    }
+}

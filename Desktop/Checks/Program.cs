@@ -49,6 +49,15 @@ try
     var auth = Path.Combine(home, "auth.json");
     var storage = Path.Combine(root, "store");
     var store = new Store(home, storage, new TestProtection());
+    const string phrase = "тестовый паролёк 🔒";
+    if (args is ["--interop", var source, var destination])
+    {
+        Check(store.ImportProfiles(source, phrase) == (2, 0), "import Swift archive");
+        var imported = store.Snapshot();
+        Check(imported.Profiles.Any(s => s.Access == "fixture-2") && imported.Active == null, "interop refreshed test profile");
+        store.ExportProfiles(imported.Profiles.Select(s => s.Profile.Id).ToArray(), destination, phrase);
+        return;
+    }
     var first = Fixture("alpha");
     var fresh = Fixture("alpha", "fresh");
     var second = Fixture("beta");
@@ -115,6 +124,24 @@ try
     File.SetLastWriteTimeUtc(auth, lastWrite.AddSeconds(5));
     Check(store.AuthModified != lastWrite && store.Snapshot().Active!.Data.SequenceEqual(fresh.Data),
         "detect externally refreshed login");
+    var path = Path.Combine(root, "transfer.prism");
+    var ids = new[] { first.Profile.Id, second.Profile.Id };
+    await Reject(() => Task.Run(() => store.ExportProfiles(ids, path, "short")), "short password rejected");
+    store.ExportProfiles(ids, path, phrase);
+    var archive = File.ReadAllBytes(path);
+    store.ExportProfiles(ids, path, phrase);
+    Check(!File.ReadAllBytes(path).SequenceEqual(archive) && !Encoding.UTF8.GetString(archive).Contains("fake-refresh"),
+        "authenticated export uses random salt and nonce");
+    var other = new Store(Path.Combine(root, "imported"), Path.Combine(root, "other"), new TestProtection());
+    await Reject(() => Task.Run(() => other.ImportProfiles(path, phrase + "!")), "wrong password rejected");
+    archive[35] ^= 1;
+    await Reject(() => Task.Run(() => Transfer.Open(archive, phrase)), "corrupt file rejected");
+    Check(other.Snapshot().Profiles.Count == 0, "rejected transfer leaves vault unchanged");
+    other.Import(second);
+    Check(other.ImportProfiles(path, phrase.Normalize(NormalizationForm.FormD)) == (1, 1) &&
+          other.ImportProfiles(path, phrase) == (0, 2), "merge is idempotent");
+    Check(other.Snapshot().Profiles.Any(s => s.Access == fresh.Access) && other.Snapshot().Active == null &&
+        File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "transfer latest saved login without switching");
     await Reject(() => store.Switch(second.Profile.Id, _ => throw new PrismException("fail")), "verification rejection");
     Check(File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "rollback restores current bytes");
     await store.Switch(second.Profile.Id, client.Verify);

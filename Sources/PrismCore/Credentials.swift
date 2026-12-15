@@ -7,10 +7,15 @@ public enum PrismError: LocalizedError, Equatable {
     case unsupportedCredential, noCredential, unsafeFile, fileIO, busy, changed
     case keychain(Int32), profileMissing, verification, rollback, storageMode
     case runtimeMissing, runtimeFailed, timeout, browser, loginFailed, desktopBusy, desktopMissing
+    case invalidArchive, weakPassword, archiveSize, transferRollback
     case usageReauthentication
 
     public var errorDescription: String? {
         switch self {
+        case .invalidArchive: return "Неверный пароль или повреждённый файл Prism."
+        case .weakPassword: return "Нужен пароль от 12 символов, до 1024 байт."
+        case .archiveSize: return "Для переноса выбери от 1 до 256 аккаунтов. Размер файла до 8 МБ."
+        case .transferRollback: return "Импорт прерван. Не удалось удалить часть новых записей из Связки ключей."
         case .unsupportedCredential: return "Поддерживаются сохранённые входы в ChatGPT через Codex."
         case .noCredential: return "В выбранной папке Codex нет сохранённого входа."
         case .unsafeFile: return "Файл входа или папка недоступны для безопасной записи."
@@ -112,7 +117,7 @@ public enum PrivateFile {
         else { throw PrismError.unsafeFile }
     }
 
-    public static func read(_ url: URL) throws -> Data? {
+    public static func read(_ url: URL, limit: Int = maximumBytes) throws -> Data? {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -123,20 +128,20 @@ public enum PrivateFile {
         var info = stat()
         guard Darwin.fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_uid == geteuid(), info.st_nlink == 1,
-              (0...Int64(maximumBytes)).contains(info.st_size)
+              (0...Int64(limit)).contains(info.st_size)
         else { throw PrismError.unsafeFile }
         do {
-            let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
-            guard data.count <= maximumBytes else { throw PrismError.unsafeFile }
+            let data = try handle.read(upToCount: limit + 1) ?? Data()
+            guard data.count <= limit else { throw PrismError.unsafeFile }
             return data
         } catch let error as PrismError { throw error }
         catch { throw PrismError.fileIO }
     }
 
-    public static func write(_ data: Data, to url: URL, replacing expected: Data?) throws {
+    public static func write(_ data: Data, to url: URL, replacing expected: Data?, limit: Int = maximumBytes) throws {
         let parent = url.deletingLastPathComponent()
         try makeDirectory(parent)
-        guard data.count <= maximumBytes else { throw PrismError.fileIO }
+        guard data.count <= limit else { throw PrismError.fileIO }
         let temp = parent.appendingPathComponent(".prism-\(UUID().uuidString)")
         let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PrismError.fileIO }
@@ -145,7 +150,7 @@ public enum PrivateFile {
         do {
             try handle.write(contentsOf: data)
             try handle.synchronize()
-            guard try read(url) == expected else { throw PrismError.changed }
+            guard try read(url, limit: limit) == expected else { throw PrismError.changed }
             guard Darwin.rename(temp.path, url.path) == 0 else { throw PrismError.fileIO }
         } catch let error as PrismError { throw error }
         catch { throw PrismError.fileIO }

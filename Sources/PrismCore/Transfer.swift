@@ -1,0 +1,76 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+import Security
+
+// v1: authenticated magic + 16-byte salt, then GCM nonce (12), ciphertext, tag (16).
+// Only the fields of a saved ChatGPT session travel between devices.
+enum Transfer {
+    private static let magic = Data("PRISM\u{1}".utf8)
+    private static let headerSize = magic.count + 16
+    static let maxBytes = 8 * 1024 * 1024
+    private struct Entry: Codable {
+        struct Tokens: Codable {
+            let id_token: String
+            let access_token: String
+            let refresh_token: String
+            let account_id: String?
+        }
+        let tokens: Tokens
+        let last_refresh: String?
+        let auth_mode: String?
+    }
+
+    private static func derive(_ password: String, salt: Data) throws -> SymmetricKey {
+        let phrase = password.precomposedStringWithCanonicalMapping
+        guard phrase.unicodeScalars.count >= 12, phrase.utf8.count <= 1024,
+              !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PrismError.weakPassword }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        defer { _ = bytes.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) } }
+        let status = phrase.withCString { text in
+            salt.withUnsafeBytes { raw in
+                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), text, phrase.utf8.count,
+                    raw.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 600_000, &bytes, 32)
+            }
+        }
+        guard status == kCCSuccess else { throw PrismError.fileIO }
+        return SymmetricKey(data: bytes)
+    }
+
+    static func seal(_ sessions: [Credential], password: String) throws -> Data {
+        guard (1...256).contains(sessions.count) else { throw PrismError.archiveSize }
+        var salt = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, 16, &salt) == errSecSuccess else { throw PrismError.fileIO }
+        let header = magic + Data(salt)
+        let key = try derive(password, salt: Data(salt))
+        let entries = try sessions.map { try JSONDecoder().decode(Entry.self, from: $0.data) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        var plain = try encoder.encode(entries)
+        defer { plain.resetBytes(in: 0..<plain.count) }
+        guard plain.count + headerSize + 28 <= maxBytes else { throw PrismError.archiveSize }
+        guard let box = try AES.GCM.seal(plain, using: key, authenticating: header).combined else { throw PrismError.fileIO }
+        return header + box
+    }
+
+    static func open(_ file: Data, password: String) throws -> [Credential] {
+        guard file.starts(with: magic), file.count > headerSize + 28, file.count <= maxBytes else {
+            throw PrismError.invalidArchive
+        }
+        let header = file.prefix(headerSize)
+        let key = try derive(password, salt: header.suffix(16))
+        do {
+            let box = try AES.GCM.SealedBox(combined: file.dropFirst(headerSize))
+            var plain = try AES.GCM.open(box, using: key, authenticating: header)
+            defer { plain.resetBytes(in: 0..<plain.count) }
+            let entries = try JSONDecoder().decode([Entry].self, from: plain)
+            guard (1...256).contains(entries.count) else { throw PrismError.invalidArchive }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let items = try entries.map { try Credential(encoder.encode($0)) }
+            guard Set(items.map { $0.identity.id }).count == items.count else { throw PrismError.invalidArchive }
+            return items
+        } catch { throw PrismError.invalidArchive }
+    }
+}
