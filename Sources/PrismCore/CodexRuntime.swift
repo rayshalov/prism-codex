@@ -152,7 +152,7 @@ final class Session {
 
     func initialize(experimental: Bool) async throws {
         _ = try await request("initialize", [
-            "clientInfo": ["name": "prism_switch", "version": "1.10.1"],
+            "clientInfo": ["name": "prism_switch", "version": "1.11.0"],
             "capabilities": ["experimentalApi": experimental]
         ])
         try send(["method": "initialized"])

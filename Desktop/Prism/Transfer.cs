@@ -39,20 +39,68 @@ internal static class Transfer
         try
         {
             if (plain.Length + Start + Tag > limit) throw new PrismException("Превышен размер файла.");
-            var file = new byte[Start + plain.Length + Tag];
-            magic.CopyTo(file);
-            RandomNumberGenerator.Fill(file.AsSpan(magic.Length, 16 + 12));
-            var key = Key(password, file.AsSpan(magic.Length, 16), magic);
-            try
-            {
-                using var aes = new AesGcm(key, Tag);
-                aes.Encrypt(file.AsSpan(Header, 12), plain, file.AsSpan(Start, plain.Length),
-                    file.AsSpan(file.Length - Tag), file.AsSpan(0, Header));
-                return file;
-            }
+            var header = RandomHeader(magic);
+            var key = Key(password, header.AsSpan(magic.Length), magic);
+            try { return Encrypt(plain, header, key); }
             finally { CryptographicOperations.ZeroMemory(key); }
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    private static byte[] RandomHeader(ReadOnlySpan<byte> magic)
+    {
+        var header = new byte[Header];
+        magic.CopyTo(header);
+        RandomNumberGenerator.Fill(header.AsSpan(magic.Length));
+        return header;
+    }
+
+    private static byte[] Encrypt(byte[] plain, byte[] header, byte[] key)
+    {
+        var file = new byte[Start + plain.Length + Tag];
+        header.CopyTo(file, 0);
+        RandomNumberGenerator.Fill(file.AsSpan(Header, 12));
+        using var aes = new AesGcm(key, Tag);
+        aes.Encrypt(file.AsSpan(Header, 12), plain, file.AsSpan(Start, plain.Length),
+            file.AsSpan(file.Length - Tag), header);
+        return file;
+    }
+
+    // One PBKDF2 per salt per pass, a fresh GCM nonce per chat write.
+    internal sealed class ChatKeys(string password) : IDisposable
+    {
+        private static ReadOnlySpan<byte> ChatMagic => "PRCH02"u8;
+        private readonly Dictionary<string, byte[]> keys = [];
+        private byte[]? current;
+
+        private byte[] Resolve(ReadOnlySpan<byte> header)
+        {
+            var id = Convert.ToHexString(header);
+            if (keys.TryGetValue(id, out var cached)) return cached;
+            if (keys.Count >= 32) throw new PrismException(Invalid);
+            var key = Key(password, header[ChatMagic.Length..], SyncMagic);
+            keys.Add(id, key);
+            current = header.ToArray();
+            return key;
+        }
+
+        internal byte[] Decrypt(byte[] file)
+        {
+            if (file.Length <= Start + Tag || !file.AsSpan().StartsWith(ChatMagic)) throw new PrismException(Invalid);
+            return Transfer.Decrypt(file, Resolve(file.AsSpan(0, Header)));
+        }
+
+        internal byte[] Encrypt(byte[] plain)
+        {
+            var header = current ?? RandomHeader(ChatMagic);
+            return Transfer.Encrypt(plain, header, Resolve(header));
+        }
+
+        public void Dispose()
+        {
+            foreach (var key in keys.Values) CryptographicOperations.ZeroMemory(key);
+            keys.Clear();
+        }
     }
 
     internal static Session[] Open(byte[] file, string password)
@@ -75,6 +123,12 @@ internal static class Transfer
         if (file.Length <= Start + Tag || file.Length > limit || !file.AsSpan().StartsWith(magic))
             throw new PrismException(Invalid);
         var key = Key(password, file.AsSpan(magic.Length, 16), magic);
+        try { return Decrypt(file, key); }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private static byte[] Decrypt(byte[] file, byte[] key)
+    {
         var plain = new byte[file.Length - Start - Tag];
         try
         {
@@ -88,6 +142,5 @@ internal static class Transfer
             CryptographicOperations.ZeroMemory(plain);
             throw new PrismException(Invalid);
         }
-        finally { CryptographicOperations.ZeroMemory(key); }
     }
 }

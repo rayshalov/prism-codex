@@ -180,7 +180,9 @@ try
     var cloud = Directory.CreateDirectory(Path.Combine(root, "drive")).FullName;
     var receiver = new Codex(Path.Combine(root, "receiver"), () => [new(Environment.ProcessPath!, true)]);
     var sent = await client.SyncChats(cloud, root, syncPassword, () => true, default);
-    Check(sent.Sent == 1 && Directory.GetFiles(cloud, "*.prismsync").Length == 1, "encrypted sync snapshot");
+    Check(sent.Sent == 1 && Directory.GetFiles(cloud, "*.prismchat").Length == 1, "encrypted per-chat file");
+    var repeated = await client.SyncChats(cloud, root, syncPassword, () => true, default);
+    Check(repeated.Sent == 0, "unchanged chat is not sent again");
     await Reject(() => receiver.SyncChats(cloud, root, "8", () => true, default), "sync rejects another key");
     var deferred = await receiver.SyncChats(cloud, root, syncPassword, () => false, default);
     Check(deferred.Pending == 1 && deferred.Added == 0, "sync waits for idle Codex");

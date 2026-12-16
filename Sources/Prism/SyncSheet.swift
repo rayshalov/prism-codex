@@ -3,7 +3,6 @@ import PrismCore
 import SwiftUI
 
 struct SyncSettings: Codable {
-    var provider = "iCloud Drive"
     var folder = ""
     var workspace = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Prism Chats").path
     var automatic = false
@@ -28,7 +27,6 @@ struct SyncSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selection
     @State private var draft: SyncSettings
     @State private var period: String
     @State private var password = ""
@@ -36,7 +34,6 @@ struct SyncSheet: View {
     @FocusState private var field: Field?
     private enum Field { case password, confirmation, period }
     private let saved: SyncSettings?
-    private let providers = ["iCloud Drive", "Google Диск", "Другая папка"]
 
     init(model: AppModel) {
         self.model = model
@@ -54,7 +51,7 @@ struct SyncSheet: View {
         return value
     }
     private var scheduleOnly: Bool {
-        guard let saved = saved, reuse, saved.provider == draft.provider, saved.workspace == draft.workspace else { return false }
+        guard let saved = saved, reuse, saved.workspace == draft.workspace else { return false }
         return saved.automatic != draft.automatic || (draft.automatic && saved.minutes != validPeriod)
     }
     private var valid: Bool {
@@ -77,41 +74,12 @@ struct SyncSheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Выбрать"
-        panel.message = cloud ? "Выбери общую папку в \(draft.provider) на обоих устройствах." : "Рабочая папка для новых чатов на этом Mac"
+        panel.message = cloud ? "Выбери одну и ту же папку на обоих устройствах." : "Рабочая папка для новых чатов на этом Mac"
         let path = cloud ? draft.folder : draft.workspace
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let suggested = draft.provider == "iCloud Drive" ? "Library/Mobile Documents/com~apple~CloudDocs" : "Library/CloudStorage"
-        panel.directoryURL = path.isEmpty ? home.appendingPathComponent(suggested) : URL(fileURLWithPath: path)
+        panel.directoryURL = path.isEmpty ? home : URL(fileURLWithPath: path)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if cloud { draft.folder = url.path } else { draft.workspace = url.path }
-    }
-
-    private var providerBar: some View {
-        HStack(spacing: 3) {
-            ForEach(providers, id: \.self) { name in
-                let selected = draft.provider == name
-                Button {
-                    if !selected {
-                        draft.provider = name
-                        draft.folder = ""
-                    }
-                } label: {
-                    Text(name).font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(selected ? Palette.background(scheme) : ink)
-                        .frame(maxWidth: .infinity).frame(height: 30)
-                        .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: 4).fill(ink)
-                                    .matchedGeometryEffect(id: "provider", in: selection)
-                            }
-                        }.contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(3).background(GlassSurface(radius: 7, intensity: 0.18))
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84), value: draft.provider)
     }
 
     private func folder(_ title: String, _ path: String, cloud: Bool) -> some View {
@@ -126,8 +94,10 @@ struct SyncSheet: View {
             }
             Spacer(minLength: 0)
             Button { pick(cloud) } label: {
-                Text("Выбрать…").font(.system(size: 12, weight: .medium)).frame(width: 86, height: 28)
-            }.buttonStyle(GlassButton()).accessibilityLabel("Выбрать папку — " + title)
+                Text(cloud ? "Выбрать папку синхронизации" : "Изменить…")
+                    .font(.system(size: 12, weight: .medium)).padding(.horizontal, 12).frame(height: 29)
+            }.buttonStyle(GlassButton()).fixedSize()
+                .accessibilityLabel(cloud ? "Выбрать папку синхронизации" : "Изменить рабочую папку новых чатов")
         }.padding(.horizontal, 12).frame(height: 52)
     }
 
@@ -212,9 +182,8 @@ struct SyncSheet: View {
                 Spacer()
                 PrismWordmark().frame(width: 104, height: 28)
             }.padding(.bottom, 4)
-            providerBar
             VStack(spacing: 0) {
-                folder("Общая папка на обоих устройствах", draft.folder, cloud: true)
+                folder("Общая папка", draft.folder, cloud: true)
                 Rectangle().fill(ink.opacity(0.14)).frame(height: 1).padding(.horizontal, 12)
                 folder("Рабочая папка новых чатов", draft.workspace, cloud: false)
             }.background(GlassSurface(radius: 6, intensity: 0.23))
@@ -226,7 +195,7 @@ struct SyncSheet: View {
                 Text(hint).font(.system(size: 11)).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
             }
             schedule
-            Text("Prism шифрует чаты всех аккаунтов, включая архив. Разные продолжения сохраняются отдельно. Для приёма закрой Codex.")
+            Text("Prism шифрует и отправляет только новые и изменённые чаты всех аккаунтов, включая архив. Разные продолжения сохраняются отдельно. Для приёма закрой Codex.")
                 .font(.system(size: 12)).foregroundStyle(ink.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
             if !model.syncStatus.isEmpty {
                 Text(model.syncStatus).font(.system(size: 11)).foregroundStyle(ink.opacity(0.8))

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace Prism;
@@ -6,8 +7,8 @@ namespace Prism;
 internal sealed record SyncReport(int Sent, int Added, int Extended, int Conflicts, int Pending)
 {
     internal string Summary => Pending > 0
-        ? $"В папке — {Sent}. Ожидают импорта — {Pending}. Закройте Codex и повторите синхронизацию."
-        : $"В папке — {Sent} · новых — {Added} · продолжений — {Extended} · расхождений — {Conflicts}";
+        ? $"Отправлено — {Sent}. Ожидают импорта — {Pending}. Закройте Codex и повторите синхронизацию."
+        : $"Отправлено — {Sent} · новых — {Added} · продолжений — {Extended} · расхождений — {Conflicts}";
 }
 
 internal sealed partial class Codex
@@ -55,9 +56,15 @@ internal sealed partial class Codex
         finally { File.Delete(temp); }
     }
 
-    private static Archive OpenSnapshot(byte[] data, string password)
+    private static string ChatFile(string device, Chat chat)
     {
-        var a = DecodeArchive(Transfer.Decrypt(data, password, Transfer.SyncMagic, HistoryLimit));
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(device + "/" + chat.Id.ToLowerInvariant()));
+        return "prism-" + Convert.ToHexStringLower(digest) + ".prismchat";
+    }
+
+    private static Archive DecodeSnapshot(byte[] plain)
+    {
+        var a = DecodeArchive(plain);
         if (!Guid.TryParseExact(a.Device, "D", out _) || a.Platform is not ("Mac" or "Windows" or "Linux") ||
             a.Projects.Count != 0 || a.Chats.Any(c => c.Cwd != "" || c.Project != "" ||
                 c.Messages.FirstOrDefault()?.Role != "user" || c.Messages.Any(m => m.Text.Length == 0) ||
@@ -119,31 +126,44 @@ internal sealed partial class Codex
             disk = bytes;
         }
 
-        var mine = Path.Combine(folder, $"prism-{index.Device}.prismsync");
         var platform = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "Mac" : "Linux";
         var here = DeviceLabel(platform, index.Device);
-        byte[]? previous = null;
-        Archive? old = null;
+        // Read old snapshots as baselines. Authenticate all files before writing.
+        using var keys = new Transfer.ChatKeys(password);
+        var previous = new Dictionary<string, byte[]>();
+        var published = new Dictionary<string, List<Chat>>();
+        List<Chat> Family(Chat chat)
+        {
+            if (!published.TryGetValue(chat.Root!, out var chats)) published[chat.Root!] = chats = [];
+            return chats;
+        }
         var incoming = new List<(Chat Chat, string Origin)>();
-        var paths = Directory.EnumerateFiles(folder, "prism-*.prismsync").Order(StringComparer.Ordinal).ToList();
-        if (paths.Count > 32) throw new PrismException(SyncError);
+        var paths = Directory.EnumerateFiles(folder, "prism-*")
+            .Where(p => Path.GetExtension(p) is ".prismsync" or ".prismchat").Order(StringComparer.Ordinal).ToList();
+        var legacyCount = paths.Count(p => Path.GetExtension(p) == ".prismsync");
+        var count = paths.Count - legacyCount;
+        if (legacyCount > 32 || count > 16384) throw new PrismException(SyncError);
         long total = 0;
         foreach (var path in paths)
         {
             token.ThrowIfCancellationRequested();
             var data = ReadSnapshot(path);
             if ((total += data.Length) > 256 * 1024 * 1024) throw new PrismException(SyncError);
-            var snapshot = OpenSnapshot(data, password);
-            if (path == mine)
+            var legacy = Path.GetExtension(path) == ".prismsync";
+            var snapshot = DecodeSnapshot(legacy ? Transfer.Decrypt(data, password, Transfer.SyncMagic, HistoryLimit)
+                : keys.Decrypt(data));
+            if (!legacy)
             {
-                if (snapshot.Device != index.Device) throw new PrismException(SyncError);
-                old = snapshot;
-                previous = data;
+                var name = Path.GetFileName(path);
+                if (snapshot.Chats.Count != 1 || name != ChatFile(snapshot.Device!, snapshot.Chats[0]))
+                    throw new PrismException(SyncError);
+                if (snapshot.Device == index.Device) previous[name] = data;
             }
-            else
+            var origin = DeviceLabel(snapshot.Platform!, snapshot.Device!);
+            foreach (var chat in snapshot.Chats)
             {
-                var origin = DeviceLabel(snapshot.Platform!, snapshot.Device!);
-                incoming.AddRange(snapshot.Chats.Select(c => (c, origin)));
+                Family(chat).Add(chat);
+                if (snapshot.Device != index.Device) incoming.Add((chat, origin));
             }
         }
 
@@ -155,16 +175,31 @@ internal sealed partial class Codex
             Cwd = "",
             Project = ""
         }).ToList();
-        var outgoing = known.Where(c => c.Messages.FirstOrDefault()?.Role == "user").OrderBy(c => c.Id, StringComparer.Ordinal).ToList();
-        var packet = new Archive(1, [], outgoing, index.Device, platform);
-        var plain = JsonSerializer.SerializeToUtf8Bytes(packet, ArchiveJson);
-        try
+        if (disk == null) Save();
+        int sent = 0;
+        // A replica with a different local ID, title or timestamp is still the
+        // same conversation. Only send new heads, longest first.
+        foreach (var chat in known.OrderByDescending(c => c.Messages.Count))
         {
-            if (disk == null) Save();
-            if (old == null || !plain.SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(old, ArchiveJson)))
-                Publish(mine, previous, Transfer.Encrypt(plain, password, Transfer.SyncMagic, 64 * 1024 * 1024 + 50));
+            token.ThrowIfCancellationRequested();
+            if (chat.Messages.FirstOrDefault()?.Role != "user" || Family(chat).Any(c => Covers(c, chat))) continue;
+            var name = ChatFile(index.Device, chat);
+            var packet = new Archive(1, [], [chat], index.Device, platform);
+            var plain = JsonSerializer.SerializeToUtf8Bytes(packet, ArchiveJson);
+            try
+            {
+                if (plain.Length > 64 * 1024 * 1024) throw new PrismException(SyncError);
+                var bytes = keys.Encrypt(plain);
+                var old = previous.GetValueOrDefault(name);
+                total += bytes.Length - (old?.Length ?? 0);
+                if (old == null) count++;
+                if (count > 16384 || total > 256 * 1024 * 1024) throw new PrismException(SyncError);
+                Publish(Path.Combine(folder, name), old, bytes);
+                Family(chat).Add(chat);
+                sent++;
+            }
+            finally { CryptographicOperations.ZeroMemory(plain); }
         }
-        finally { CryptographicOperations.ZeroMemory(plain); }
 
         var changes = new List<(Chat Chat, string? Project)>();
         var renames = new Dictionary<string, string>();
@@ -236,6 +271,6 @@ internal sealed partial class Codex
             foreach (var (threadId, name) in renames)
                 await rpc.Request("thread/name/set", new { threadId, name });
         }
-        return new(outgoing.Count, added, extended, conflicts, pending);
+        return new(sent, added, extended, conflicts, pending);
     }
 }

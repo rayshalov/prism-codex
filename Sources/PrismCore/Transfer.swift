@@ -52,11 +52,48 @@ enum Transfer {
         return try encrypt(plain, password: password, magic: magic)
     }
 
-    static func encrypt(_ plain: Data, password: String, magic: Data) throws -> Data {
+    // A folder can contain thousands of chats. Derive a key once per salt
+    // per pass, with a fresh random GCM nonce for every individual write.
+    struct ChatKeys {
+        private static let magic = Data("PRCH02".utf8)
+        private var keys: [Data: SymmetricKey] = [:]
+        private var current: Data?
+
+        private mutating func key(_ header: Data, password: String) throws -> SymmetricKey {
+            if let cached = keys[header] { return cached }
+            guard keys.count < 32 else { throw PrismError.historySize }
+            let key = try derive(password, salt: header.suffix(16), magic: syncMagic)
+            keys[header] = key
+            current = header
+            return key
+        }
+
+        mutating func decrypt(_ file: Data, password: String) throws -> Data {
+            guard file.starts(with: Self.magic), file.count > headerSize + 28 else { throw PrismError.invalidArchive }
+            let key = try key(file.prefix(headerSize), password: password)
+            return try Transfer.decrypt(file, key: key)
+        }
+
+        mutating func encrypt(_ plain: Data, password: String) throws -> Data {
+            let header = try current ?? randomHeader(Self.magic)
+            let key = try key(header, password: password)
+            return try Transfer.encrypt(plain, header: header, key: key)
+        }
+    }
+
+    private static func randomHeader(_ magic: Data) throws -> Data {
         var salt = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, 16, &salt) == errSecSuccess else { throw PrismError.fileIO }
-        let header = magic + Data(salt)
-        let key = try derive(password, salt: Data(salt), magic: magic)
+        return magic + Data(salt)
+    }
+
+    static func encrypt(_ plain: Data, password: String, magic: Data) throws -> Data {
+        let header = try randomHeader(magic)
+        let key = try derive(password, salt: header.suffix(16), magic: magic)
+        return try encrypt(plain, header: header, key: key)
+    }
+
+    private static func encrypt(_ plain: Data, header: Data, key: SymmetricKey) throws -> Data {
         guard let box = try AES.GCM.seal(plain, using: key, authenticating: header).combined else { throw PrismError.fileIO }
         return header + box
     }
@@ -81,6 +118,11 @@ enum Transfer {
         }
         let header = file.prefix(headerSize)
         let key = try derive(password, salt: header.suffix(16), magic: magic)
+        return try decrypt(file, key: key)
+    }
+
+    private static func decrypt(_ file: Data, key: SymmetricKey) throws -> Data {
+        let header = file.prefix(headerSize)
         do {
             let box = try AES.GCM.SealedBox(combined: file.dropFirst(headerSize))
             return try AES.GCM.open(box, using: key, authenticating: header)

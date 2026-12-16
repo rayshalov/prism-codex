@@ -13,7 +13,7 @@ namespace Prism;
 
 internal sealed partial class Dashboard
 {
-    internal sealed record SyncSettings(int Provider, string Folder, string Workspace, bool Automatic,
+    internal sealed record SyncSettings(string Folder, string Workspace, bool Automatic,
         byte[] ProtectedKey, string Last, int IntervalMinutes = 5)
     {
         internal int Minutes => IntervalMinutes is >= 1 and <= 1440 ? IntervalMinutes : 5;
@@ -119,10 +119,6 @@ internal sealed partial class Dashboard
         body.Margin = new Thickness(22);
         body.Children.Add(Row("*,Auto", Text("Синхронизация чатов", 21, true),
             new PrismMark(Dark) { Width = 104, Height = 27 }));
-        var providers = new[] { "iCloud Drive", "Google Диск", "Другая папка" };
-        var provider = sync?.Provider is >= 0 and <= 2 ? sync.Provider : 0;
-        var segments = new List<Button>();
-        var strip = new Grid { ColumnDefinitions = new("*,*,*") };
         Border Panel(Control content, Thickness padding, bool strong = false) => new()
         {
             Background = strong ? Paint(Dark ? "#BA242423" : "#B5F8F7F2") : Tint,
@@ -132,7 +128,6 @@ internal sealed partial class Dashboard
             Padding = padding,
             Child = content
         };
-        body.Children.Add(Panel(strip, new Thickness(3), true));
         var shared = sync?.Folder ?? "";
         var workspace = sync?.Workspace ?? DefaultWorkspace;
         TextBlock Info(string value)
@@ -213,11 +208,6 @@ internal sealed partial class Dashboard
         bool scheduleOnly = false;
         void Validate()
         {
-            for (int i = 0; i < segments.Count; i++)
-            {
-                segments[i].Background = provider == i ? Ink : Brushes.Transparent;
-                segments[i].Foreground = provider == i ? Paper : Ink;
-            }
             cloudPath.Text = shared == "" ? "Не выбрана" : shared;
             workPath.Text = workspace;
             ToolTip.SetTip(cloudPath, shared);
@@ -235,7 +225,7 @@ internal sealed partial class Dashboard
             smaller.IsEnabled = Minutes() != 1;
             larger.IsEnabled = Minutes() != 1440;
             scheduleHint.Text = enabled ? "Пока открыт Prism" : "Сейчас только вручную";
-            scheduleOnly = reuse && sync != null && sync.Provider == provider && sync.Workspace == workspace &&
+            scheduleOnly = reuse && sync != null && sync.Workspace == workspace &&
                 (enabled != sync.Automatic || (enabled && Minutes() != sync.Minutes));
             confirm.Content = scheduleOnly ? "Сохранить" : "Синхронизировать";
             bool matches = phrase == (repeat.Text ?? "").Normalize();
@@ -248,42 +238,21 @@ internal sealed partial class Dashboard
             confirm.IsEnabled = shared.Length != 0 && (!enabled || Minutes() != null) &&
                 (reuse || (!string.IsNullOrWhiteSpace(phrase) && !large && matches));
         }
-        foreach (var name in providers)
-        {
-            int index = segments.Count;
-            var button = ActionButton(name, () =>
-            {
-                if (provider == index) return;
-                provider = index;
-                shared = "";
-                Validate();
-            });
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            button.Height = 30;
-            button.FontSize = 12;
-            button.BorderThickness = new Thickness(0);
-            Grid.SetColumn(button, index);
-            strip.Children.Add(button);
-            segments.Add(button);
-        }
         var folders = Stack(9);
         void AddFolder(string label, bool cloud)
         {
             var fields = Stack(3);
             fields.Children.Add(Text(label, 13, true));
             fields.Children.Add(cloud ? cloudPath : workPath);
-            var pick = ActionButton("Выбрать…", async () =>
+            var pick = ActionButton(cloud ? "Выбрать папку синхронизации" : "Изменить…", async () =>
             {
                 try
                 {
                     var hint = cloud ? shared : workspace;
-                    if (cloud && hint == "" && provider != 2)
-                        hint = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                            provider == 0 ? "iCloudDrive" : "Google Drive");
                     using var start = Directory.Exists(hint) ? await dialog.StorageProvider.TryGetFolderFromPathAsync(hint) : null;
                     var result = await dialog.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
                     {
-                        Title = cloud ? $"Общая папка · {providers[provider]}" : label,
+                        Title = cloud ? "Выберите одну и ту же папку на обоих устройствах" : label,
                         SuggestedStartLocation = start,
                         AllowMultiple = false
                     });
@@ -310,7 +279,7 @@ internal sealed partial class Dashboard
             };
             folders.Children.Add(Row("24,10,*,10,Auto", symbol, new Border(), fields, new Border(), pick));
         }
-        AddFolder("Общая папка на обоих устройствах", true);
+        AddFolder("Общая папка", true);
         folders.Children.Add(new Border { Background = Tint, Height = 1 });
         AddFolder("Рабочая папка новых чатов", false);
         body.Children.Add(Panel(folders, new Thickness(12, 10), true));
@@ -323,7 +292,7 @@ internal sealed partial class Dashboard
         credentials.Children.Add(hint);
         body.Children.Add(credentials);
         body.Children.Add(Panel(Row("52,*,Auto", automatic, schedule, period), new Thickness(12, 10)));
-        body.Children.Add(Info("Prism шифрует чаты всех аккаунтов, включая архив. Разные продолжения сохраняются отдельно. Для приёма закройте Codex."));
+        body.Children.Add(Info("Prism шифрует и отправляет только новые и изменённые чаты всех аккаунтов, включая архив. Разные продолжения сохраняются отдельно. Для приёма закройте Codex."));
         if (!string.IsNullOrEmpty(syncStatus)) body.Children.Add(Info(syncStatus));
         var buttons = Stack(8, true);
         buttons.HorizontalAlignment = HorizontalAlignment.Right;
@@ -354,7 +323,7 @@ internal sealed partial class Dashboard
         try
         {
             if (!await dialog.ShowDialog<bool>(this)) return;
-            var draft = new SyncSettings(provider, shared, workspace, automatic.IsChecked == true,
+            var draft = new SyncSettings(shared, workspace, automatic.IsChecked == true,
                 sync?.ProtectedKey ?? [], sync?.Last ?? "", Minutes() ?? sync?.Minutes ?? 5);
             if (scheduleOnly)
             {

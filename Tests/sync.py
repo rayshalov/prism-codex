@@ -41,6 +41,10 @@ def extend(home, tid, prompt):
                 break
 
 
+def snapshot(folder):
+    return {f.name: (f.stat().st_mtime_ns, f.read_bytes()) for f in folder.iterdir()}
+
+
 def check(source, dest):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
@@ -50,15 +54,18 @@ def check(source, dest):
             d.mkdir()
         tid, archived = fixture(a, root)
         assert sync(source,a,folder) == (0,0,0,0)
-        first = next(folder.glob("*.prismsync"))
+        baseline = snapshot(folder)
+        assert len(baseline) == 2 and all(n.endswith(".prismchat") and tid not in n for n in baseline)
+        first = next(folder.glob("*.prismchat"))
         data = first.read_bytes()
-        assert data.startswith(b"PRSY01") and tid.encode() not in data and str(root).encode() not in data
-        assert sync(source,a,folder) == (0,0,0,0) and data == first.read_bytes()
+        assert data.startswith(b"PRCH02") and tid.encode() not in data and str(root).encode() not in data
+        assert sync(source,a,folder) == (0,0,0,0) and snapshot(folder) == baseline
         sync(dest,b,folder,True,PRISM_TEST_PASSWORD="wrong password for test")
         first.write_bytes(data[:-1]+bytes([data[-1]^1]))
         sync(dest,b,folder,True)
-        assert len(list(folder.iterdir())) == 1 and not (b/"sessions").exists()
+        assert len(list(folder.iterdir())) == 2 and not (b/"sessions").exists()
         first.write_bytes(data)
+        baseline = snapshot(folder)
         assert sync(dest,b,folder,PRISM_TEST_BUSY="1") == (0,0,0,2)
         assert not (b/"sessions").exists()
         assert sync(dest,b,folder) == (2,0,0,0)
@@ -67,8 +74,12 @@ def check(source, dest):
             assert [r["id"] for r in rpc("thread/list",archived=True,modelProviders=[])["data"]] == [archived]
         with server(b) as rpc:
             rpc("thread/resume",threadId=tid,excludeTurns=False)
+        assert snapshot(folder) == baseline, "imported chats echoed back"
         extend(a,tid,"Next turn")
         assert sync(source,a,folder) == (0,0,0,0)
+        updated = snapshot(folder)
+        assert updated.keys() == baseline.keys()
+        assert sum(updated[n] != baseline[n] for n in baseline) == 1
         previous = rollout(b,tid).read_bytes()
         assert sync(dest,b,folder) == (0,1,0,0)
         assert rollout(b,tid).read_bytes().startswith(previous)
@@ -76,12 +87,15 @@ def check(source, dest):
         with server(b) as rpc:
             turns = rpc("thread/resume",threadId=tid,excludeTurns=False)["thread"]["turns"]
             assert len(turns) == 4 and turns[-1]["items"][0]["content"][0]["text"] == "Next turn"
+        assert snapshot(folder) == updated
         extend(a,tid,"From A")
         extend(b,tid,"From B")
         original = [rollout(h,tid).read_bytes() for h in (a,b)]
         assert sync(source,a,folder) == (0,0,0,0)
         assert sync(dest,b,folder) == (0,0,1,0)
         assert sync(source,a,folder) == (0,0,1,0)
+        branches = snapshot(folder)
+        assert len(branches) == 3
         for binary,home in [(dest,b),(source,a),(dest,b)]:
             assert sync(binary,home,folder) == (0,0,0,0)
             with server(home) as rpc:
@@ -90,12 +104,13 @@ def check(source, dest):
                 assert all(" · Prism [" in t["name"] for t in threads)
                 assert {rpc("thread/resume",threadId=t["id"],excludeTurns=False)["thread"]["turns"][-1]
                         ["items"][0]["content"][0]["text"] for t in threads} == {"From A","From B"}
+        assert snapshot(folder) == branches, "conflict copies echoed back"
         for h,old in zip((a,b),original):
             current = rollout(h,tid).read_bytes()
             assert current.startswith(old)
             assert all(json.loads(row)["payload"]["type"] == "thread_settings_applied"
                        for row in current[len(old):].splitlines())
-        print("PASS encrypted snapshots, no-op, bad password, busy, archive, append, conflict, repeat", source)
+        print("PASS encrypted per-chat updates, no-op, bad password, busy, archive, append, conflict, repeat", source)
 
 
 def check_continuation(source, dest):
@@ -147,7 +162,40 @@ def check_passwords(source, dest, password):
         print("PASS one-character password, wrong, empty, blank and oversized password rejection", source)
 
 
+def check_new_chat(source, dest):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        (root/".prism-history-test").touch()
+        a,b,folder,workspace = [root/n for n in ("A","B","cloud","destination")]
+        for d in (a,b,folder,workspace):
+            d.mkdir()
+        tid, archived = fixture(a, root)
+        origin = rollout(a,tid)
+        def add_chat():
+            chat = str(uuid.uuid4())
+            origin.with_name(origin.name.replace(tid,chat)).write_text(origin.read_text().replace(tid,chat))
+            return chat
+        chats = [add_chat() for i in range(34)]
+        with server(a) as rpc:
+            for chat in chats:
+                rpc("thread/read",threadId=chat)
+        sync(source,a,folder)
+        baseline = snapshot(folder)
+        assert len(baseline) == 36, len(baseline)
+        assert sync(dest,b,folder,PRISM_TEST_BUSY="1") == (0,0,0,36)
+        newchat = add_chat()
+        with server(a) as rpc:
+            rpc("thread/read",threadId=newchat)
+        sync(source,a,folder)
+        newfiles = snapshot(folder)
+        assert len(newfiles) == 37 and baseline.items() <= newfiles.items()
+        assert sync(dest,b,folder,PRISM_TEST_BUSY="1") == (0,0,0,37)
+        print("PASS 36 + one new chat, all existing files intact", source)
+
+
 if __name__ == "__main__":
+    check_new_chat(SWIFT,NET)
+    check_new_chat(NET,SWIFT)
     check(SWIFT,NET)
     check(NET,SWIFT)
     check_continuation(SWIFT,NET)

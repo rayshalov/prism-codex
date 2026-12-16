@@ -4,8 +4,8 @@ import CryptoKit
 public struct SyncReport: Sendable {
     public var sent = 0, added = 0, extended = 0, conflicts = 0, pending = 0
     public var summary: String {
-        if pending > 0 { return "В папке — \(sent). Ожидают импорта — \(pending). Закрой Codex и повтори синхронизацию." }
-        return "В папке — \(sent) · новых — \(added) · продолжений — \(extended) · расхождений — \(conflicts)"
+        if pending > 0 { return "Отправлено — \(sent). Ожидают импорта — \(pending). Закрой Codex и повтори синхронизацию." }
+        return "Отправлено — \(sent) · новых — \(added) · продолжений — \(extended) · расхождений — \(conflicts)"
     }
 }
 
@@ -69,9 +69,13 @@ private enum SyncFolder {
         platform + " " + id.prefix(4).uppercased()
     }
 
-    static func open(_ data: Data, password: String) throws -> Archive {
-        var plain = try Transfer.decrypt(data, password: password, magic: Transfer.syncMagic, limit: limit)
-        defer { plain.resetBytes(in: 0..<plain.count) }
+    // Keep independent writers on different paths, even for the same thread.
+    static func name(device: String, chat: Archive.Chat) -> String {
+        let digest = SHA256.hash(data: Data((device + "/" + chat.id.lowercased()).utf8))
+        return "prism-" + digest.map { String(format: "%02x", $0) }.joined() + ".prismchat"
+    }
+
+    static func decode(_ plain: Data) throws -> Archive {
         let archive = try Archive.decode(plain)
         guard let device = archive.device, UUID(uuidString: device) != nil,
               ["Mac", "Windows", "Linux"].contains(archive.platform ?? ""),
@@ -111,28 +115,40 @@ extension CodexRuntime {
             try PrivateFile.write(bytes, to: state, replacing: disk, limit: 8 * 1024 * 1024)
             disk = bytes
         }
-        let mine = folder.appendingPathComponent("prism-\(index.device).prismsync")
-        var previous: Data?, old: Archive?
+        // Authenticate the entire folder before publishing or importing anything.
+        // Old per-device snapshots remain read-only baselines during migration.
+        var keys = Transfer.ChatKeys()
+        var previous: [String: Data] = [:]
+        var published: [String: [Archive.Chat]] = [:]
         var incoming: [(Archive.Chat, String)] = []
         let files = try fs.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix("prism-") && $0.pathExtension == "prismsync" }
+            .filter { $0.lastPathComponent.hasPrefix("prism-") && ["prismsync", "prismchat"].contains($0.pathExtension) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        guard files.count <= 32 else { throw PrismError.historySize }
+        let legacyCount = files.filter { $0.pathExtension == "prismsync" }.count
+        var count = files.count - legacyCount
+        guard legacyCount <= 32, count <= 16384 else { throw PrismError.historySize }
         var total = 0
         for file in files {
             try Task.checkCancellation()
             guard let data = try PrivateFile.read(file, limit: SyncFolder.limit) else { throw PrismError.fileIO }
             total += data.count
             guard total <= 256 * 1024 * 1024 else { throw PrismError.historySize }
-            let archive = try SyncFolder.open(data, password: password)
-            if file.lastPathComponent == mine.lastPathComponent {
-                guard archive.device == index.device else { throw PrismError.invalidArchive }
-                previous = data
-                old = archive
-            } else {
-                guard let platform = archive.platform, let device = archive.device else { throw PrismError.invalidArchive }
-                let origin = SyncFolder.label(platform, device)
-                incoming += archive.chats.map { ($0, origin) }
+            let legacy = file.pathExtension == "prismsync"
+            var plain = try legacy
+                ? Transfer.decrypt(data, password: password, magic: Transfer.syncMagic, limit: SyncFolder.limit)
+                : keys.decrypt(data, password: password)
+            defer { plain.resetBytes(in: 0..<plain.count) }
+            let archive = try SyncFolder.decode(plain)
+            guard let platform = archive.platform, let device = archive.device else { throw PrismError.invalidArchive }
+            if !legacy {
+                guard archive.chats.count == 1, file.lastPathComponent == SyncFolder.name(device: device, chat: archive.chats[0])
+                else { throw PrismError.invalidArchive }
+                if device == index.device { previous[file.lastPathComponent] = data }
+            }
+            let origin = SyncFolder.label(platform, device)
+            for chat in archive.chats {
+                published[chat.family, default: []].append(chat)
+                if device != index.device { incoming.append((chat, origin)) }
             }
         }
 
@@ -140,18 +156,27 @@ extension CodexRuntime {
         var known = local.chats.map { chat in
             chat.portable(root: index.replicas[chat.id.lowercased()]?.root ?? chat.id.lowercased())
         }
-        let outgoing = known.filter { $0.messages.first?.role == "user" }.sorted { $0.id < $1.id }
-        let snapshot = Archive(version: 1, projects: [], chats: outgoing, device: index.device, platform: "Mac")
-        var plain = try SyncFolder.encode(snapshot)
-        defer { plain.resetBytes(in: 0..<plain.count) }
         if disk == nil { try save() }
-        if try old.map(SyncFolder.encode) != plain {
-            let bytes = try Transfer.encrypt(plain, password: password, magic: Transfer.syncMagic)
-            try PrivateFile.write(bytes, to: mine, replacing: previous, limit: SyncFolder.limit)
-        }
-
         var report = SyncReport()
-        report.sent = outgoing.count
+        // Compare messages across all writers. An imported replica may have a
+        // new local ID, title or timestamp and must not echo back to the sender.
+        for chat in known.sorted(by: { $0.messages.count > $1.messages.count }) {
+            try Task.checkCancellation()
+            guard chat.messages.first?.role == "user",
+                  published[chat.family]?.contains(where: { $0.covers(chat) }) != true else { continue }
+            let name = SyncFolder.name(device: index.device, chat: chat)
+            let snapshot = Archive(version: 1, projects: [], chats: [chat], device: index.device, platform: "Mac")
+            var plain = try SyncFolder.encode(snapshot)
+            defer { plain.resetBytes(in: 0..<plain.count) }
+            let bytes = try keys.encrypt(plain, password: password)
+            let old = previous[name]
+            total += bytes.count - (old?.count ?? 0)
+            if old == nil { count += 1 }
+            guard count <= 16384, total <= 256 * 1024 * 1024 else { throw PrismError.historySize }
+            try PrivateFile.write(bytes, to: folder.appendingPathComponent(name), replacing: old, limit: SyncFolder.limit)
+            published[chat.family, default: []].append(chat)
+            report.sent += 1
+        }
         var idle = await canImport()
         var lastCheck = ProcessInfo.processInfo.systemUptime
         var changes: [(Archive.Chat, String?)] = []

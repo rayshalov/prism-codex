@@ -12,4 +12,5 @@ Desktop/**/obj/
 *.prismhistory
 
 *.prismsync
+*.prismchat
 __pycache__/
