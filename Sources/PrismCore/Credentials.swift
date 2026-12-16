@@ -7,7 +7,7 @@ public enum PrismError: LocalizedError, Equatable {
     case unsupportedCredential, noCredential, unsafeFile, fileIO, busy, changed
     case keychain(Int32), profileMissing, verification, rollback, storageMode
     case runtimeMissing, runtimeFailed, timeout, browser, loginFailed, desktopBusy, desktopMissing
-    case invalidArchive, weakPassword, archiveSize, transferRollback
+    case invalidArchive, weakPassword, syncPassword, archiveSize, transferRollback
     case historyEmpty, historyRead, historySize, historyImport, historySelection
     case usageReauthentication
 
@@ -19,6 +19,7 @@ public enum PrismError: LocalizedError, Equatable {
         case .historyRead: return "Не удалось прочитать всю историю. Обнови Codex и повтори экспорт."
         case .historySize: return "Объём текстовой истории превышает 64 МБ."
         case .invalidArchive: return "Неверный пароль или повреждённый файл Prism."
+        case .syncPassword: return "Введи непустой пароль синхронизации до 1024 байт."
         case .weakPassword: return "Нужен пароль от 12 символов, до 1024 байт."
         case .archiveSize: return "Для переноса выбери от 1 до 256 аккаунтов. Размер файла до 8 МБ."
         case .transferRollback: return "Импорт прерван. Не удалось удалить часть новых записей из Связки ключей."

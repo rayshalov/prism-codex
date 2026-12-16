@@ -7,6 +7,7 @@ import Security
 // Only the fields of a saved ChatGPT session travel between devices.
 enum Transfer {
     private static let magic = Data("PRISM\u{1}".utf8)
+    static let syncMagic = Data("PRSY01".utf8)
     private static let headerSize = magic.count + 16
     static let maxBytes = 8 * 1024 * 1024
     private struct Entry: Codable {
@@ -21,10 +22,12 @@ enum Transfer {
         let auth_mode: String?
     }
 
-    private static func derive(_ password: String, salt: Data) throws -> SymmetricKey {
+    private static func derive(_ password: String, salt: Data, magic: Data) throws -> SymmetricKey {
         let phrase = password.precomposedStringWithCanonicalMapping
-        guard phrase.unicodeScalars.count >= 12, phrase.utf8.count <= 1024,
-              !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PrismError.weakPassword }
+        guard !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, phrase.utf8.count <= 1024 else {
+            throw magic == syncMagic ? PrismError.syncPassword : PrismError.weakPassword
+        }
+        if magic != syncMagic && phrase.unicodeScalars.count < 12 { throw PrismError.weakPassword }
         var bytes = [UInt8](repeating: 0, count: 32)
         defer { _ = bytes.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) } }
         let status = phrase.withCString { text in
@@ -53,7 +56,7 @@ enum Transfer {
         var salt = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, 16, &salt) == errSecSuccess else { throw PrismError.fileIO }
         let header = magic + Data(salt)
-        let key = try derive(password, salt: Data(salt))
+        let key = try derive(password, salt: Data(salt), magic: magic)
         guard let box = try AES.GCM.seal(plain, using: key, authenticating: header).combined else { throw PrismError.fileIO }
         return header + box
     }
@@ -77,7 +80,7 @@ enum Transfer {
             throw PrismError.invalidArchive
         }
         let header = file.prefix(headerSize)
-        let key = try derive(password, salt: header.suffix(16))
+        let key = try derive(password, salt: header.suffix(16), magic: magic)
         do {
             let box = try AES.GCM.SealedBox(combined: file.dropFirst(headerSize))
             return try AES.GCM.open(box, using: key, authenticating: header)

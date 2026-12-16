@@ -128,8 +128,29 @@ def check_continuation(source, dest):
         print("PASS native original preserved, one reusable continuation", source)
 
 
+def check_passwords(source, dest, password):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        (root/".prism-history-test").touch()
+        a,b,folder,workspace = [root/n for n in ("A","B","cloud","destination")]
+        for d in (a,b,folder,workspace):
+            d.mkdir()
+        fixture(a, root)
+        for invalid in ("", "   ", "a"*1025):
+            sync(source,a,folder,True,PRISM_TEST_PASSWORD=invalid)
+            assert not list(folder.iterdir())
+        sync(source,a,folder,PRISM_TEST_PASSWORD=password)
+        sync(dest,b,folder,True,PRISM_TEST_PASSWORD="x")
+        assert not (b/"sessions").exists()
+        assert sync(dest,b,folder,PRISM_TEST_PASSWORD=password) == (2,0,0,0)
+        assert sync(source,a,folder,PRISM_TEST_PASSWORD=password) == (0,0,0,0)
+        print("PASS one-character password, wrong, empty, blank and oversized password rejection", source)
+
+
 if __name__ == "__main__":
     check(SWIFT,NET)
     check(NET,SWIFT)
     check_continuation(SWIFT,NET)
     check_continuation(NET,SWIFT)
+    check_passwords(SWIFT,NET,"7")
+    check_passwords(NET,SWIFT,"ё")

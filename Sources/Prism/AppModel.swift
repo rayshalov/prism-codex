@@ -135,9 +135,17 @@ final class AppModel: ObservableObject {
         runSync(settings, password: nil, automatic: true)
     }
 
+    func saveSchedule(_ settings: SyncSettings) {
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(settings), forKey: SyncSettings.key)
+            nextSync = Date.now.addingTimeInterval(settings.interval)
+            show(settings.automatic ? "Интервал синхронизации — \(settings.minutes) мин." : "Включена ручная синхронизация.")
+        } catch { show(message(error), error: true) }
+    }
+
     func runSync(_ settings: SyncSettings, password: String?, automatic: Bool = false) {
         guard !preview, operation == nil else { return }
-        nextSync = Date.now.addingTimeInterval(300)
+        nextSync = Date.now.addingTimeInterval(settings.interval)
         operation = "Синхронизация чатов…"
         let pending = usageTask
         pending?.cancel()

@@ -21,7 +21,6 @@ internal sealed partial class Codex
         }
     }
     private sealed record SyncIndex(string Device, Dictionary<string, Replica> Replicas);
-    private static ReadOnlySpan<byte> SyncMagic => "PRSY01"u8;
     private const int IndexLimit = 8 * 1024 * 1024;
     private const string SyncError = "Проверьте папку синхронизации, доступ к файлам и пароль.";
     private static string DeviceLabel(string platform, string id) => platform + " " + id[..4].ToUpperInvariant();
@@ -58,7 +57,7 @@ internal sealed partial class Codex
 
     private static Archive OpenSnapshot(byte[] data, string password)
     {
-        var a = DecodeArchive(Transfer.Decrypt(data, password, SyncMagic, HistoryLimit));
+        var a = DecodeArchive(Transfer.Decrypt(data, password, Transfer.SyncMagic, HistoryLimit));
         if (!Guid.TryParseExact(a.Device, "D", out _) || a.Platform is not ("Mac" or "Windows" or "Linux") ||
             a.Projects.Count != 0 || a.Chats.Any(c => c.Cwd != "" || c.Project != "" ||
                 c.Messages.FirstOrDefault()?.Role != "user" || c.Messages.Any(m => m.Text.Length == 0) ||
@@ -163,7 +162,7 @@ internal sealed partial class Codex
         {
             if (disk == null) Save();
             if (old == null || !plain.SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(old, ArchiveJson)))
-                Publish(mine, previous, Transfer.Encrypt(plain, password, SyncMagic, 64 * 1024 * 1024 + 50));
+                Publish(mine, previous, Transfer.Encrypt(plain, password, Transfer.SyncMagic, 64 * 1024 * 1024 + 50));
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
 

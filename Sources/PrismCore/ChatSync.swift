@@ -63,7 +63,6 @@ private extension Archive.Chat {
 }
 
 private enum SyncFolder {
-    static let magic = Data("PRSY01".utf8)
     static let limit = 65 * 1024 * 1024
 
     static func label(_ platform: String, _ id: String) -> String {
@@ -71,7 +70,7 @@ private enum SyncFolder {
     }
 
     static func open(_ data: Data, password: String) throws -> Archive {
-        var plain = try Transfer.decrypt(data, password: password, magic: magic, limit: limit)
+        var plain = try Transfer.decrypt(data, password: password, magic: Transfer.syncMagic, limit: limit)
         defer { plain.resetBytes(in: 0..<plain.count) }
         let archive = try Archive.decode(plain)
         guard let device = archive.device, UUID(uuidString: device) != nil,
@@ -147,7 +146,7 @@ extension CodexRuntime {
         defer { plain.resetBytes(in: 0..<plain.count) }
         if disk == nil { try save() }
         if try old.map(SyncFolder.encode) != plain {
-            let bytes = try Transfer.encrypt(plain, password: password, magic: SyncFolder.magic)
+            let bytes = try Transfer.encrypt(plain, password: password, magic: Transfer.syncMagic)
             try PrivateFile.write(bytes, to: mine, replacing: previous, limit: SyncFolder.limit)
         }
 
