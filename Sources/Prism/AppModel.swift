@@ -119,6 +119,62 @@ final class AppModel: ObservableObject {
         catch { show(message(error), error: true) }
     }
 
+    @Published var syncStatus = SyncSettings.read()?.last ?? ""
+    private var nextSync = Date.now.addingTimeInterval(12)
+
+    func disconnectSync() {
+        UserDefaults.standard.removeObject(forKey: SyncSettings.key)
+        syncStatus = ""
+        do { try SyncSettings.passwords.remove("history"); show("Синхронизация отключена. Файлы остались в облачной папке.") }
+        catch { show("Синхронизация отключена. Пароль не удалось удалить из Связки ключей.", error: true) }
+    }
+
+    func automaticSync() {
+        guard !preview, operation == nil, confirmation == nil, Date.now >= nextSync,
+              let settings = SyncSettings.read(), settings.automatic else { return }
+        runSync(settings, password: nil, automatic: true)
+    }
+
+    func runSync(_ settings: SyncSettings, password: String?, automatic: Bool = false) {
+        guard !preview, operation == nil else { return }
+        nextSync = Date.now.addingTimeInterval(300)
+        operation = "Синхронизация чатов…"
+        let pending = usageTask
+        pending?.cancel()
+        task = Task {
+            await pending?.value
+            defer { operation = nil; task = nil }
+            do {
+                let key: String
+                if let provided = password { key = provided }
+                else {
+                    guard let saved = try SyncSettings.passwords.load("history"),
+                          let value = String(data: saved, encoding: .utf8) else { throw PrismError.invalidArchive }
+                    key = value
+                }
+                let destination = URL(fileURLWithPath: settings.workspace, isDirectory: true)
+                if settings.workspace == SyncSettings().workspace {
+                    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                }
+                guard try destination.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { throw PrismError.fileIO }
+                let runtime = try CodexRuntime.locate()
+                let result = try await runtime.syncChats(home: home, folder: URL(fileURLWithPath: settings.folder, isDirectory: true),
+                    workspace: destination, password: key, canImport: { [home] in
+                        await Desktop(home: home).idleForSync()
+                    })
+                if password != nil { try SyncSettings.passwords.save(Data(key.utf8), id: "history") }
+                var updated = settings
+                updated.last = Date.now.formatted(date: .abbreviated, time: .shortened) + " · " + result.summary
+                UserDefaults.standard.set(try JSONEncoder().encode(updated), forKey: SyncSettings.key)
+                syncStatus = updated.last
+                if !automatic || result.added + result.extended + result.conflicts > 0 { show(result.summary) }
+            } catch {
+                syncStatus = "Сбой синхронизации. " + message(error)
+                show(syncStatus, error: true)
+            }
+        }
+    }
+
     func transfer(_ request: TransferRequest, password: String, scope: HistoryScope) {
         guard let store = store else { return }
         if request.history {
@@ -354,6 +410,10 @@ private struct Desktop {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).filter { !$0.isTerminated }
     }
     var isRunning: Bool { !instances.isEmpty }
+
+    func idleForSync() -> Bool {
+        !isRunning && (try? Self.cliRunning()) == false
+    }
 
     func close() async throws {
         for app in instances where !app.terminate() && !app.isTerminated { throw PrismError.desktopBusy }

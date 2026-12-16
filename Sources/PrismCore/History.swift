@@ -29,12 +29,7 @@ fileprivate struct HistoryThread: Sendable {
     let legacy: Bool
 }
 
-private struct HistoryProject {
-    let id: String
-    let name: String
-    let roots: [String]
-    var payload: HistoryObject { ["id": id, "name": name, "roots": roots] }
-}
+private typealias HistoryProject = Archive.Project
 
 private struct HistoryCatalog {
     var projects: [HistoryProject] = []
@@ -94,22 +89,31 @@ extension CodexRuntime {
                               progress: @Sendable (Int, Int) async -> Void) async throws -> HistoryExport {
         guard url.pathExtension.lowercased() == "prismhistory" else { throw PrismError.unsafeFile }
         let previous = try PrivateFile.read(url, limit: 65 * 1024 * 1024)
-        return try await connected(home: home, mode: .history) { session in
+        let archive = try await collectHistory(home: home, scope: scope, progress: progress)
+        guard !archive.chats.isEmpty || !archive.projects.isEmpty else { throw PrismError.historyEmpty }
+        let data = try Self.historyFile(archive, password: password)
+        try Task.checkCancellation()
+        try PrivateFile.write(data, to: url, replacing: previous, limit: 65 * 1024 * 1024)
+        return HistoryExport(chats: archive.chats.count, projects: archive.projects.count,
+                             empty: archive.chats.filter { $0.messages.isEmpty }.count)
+    }
+
+    func collectHistory(home: URL, scope: HistoryScope,
+                        progress: @Sendable (Int, Int) async -> Void) async throws -> Archive {
+        try await connected(home: home, mode: .history) { session in
             let catalog = try await HistoryCatalog.load(session, scope: scope)
-            let projects = catalog.projects.map(\.payload)
-            guard !catalog.choices.isEmpty || !projects.isEmpty else { throw PrismError.historyEmpty }
-            var threads: [HistoryObject] = []
-            var empty = 0, bytes = 0
+            var threads: [Archive.Chat] = []
+            var bytes = 0
             for (index, chat) in catalog.choices.enumerated() {
                 try Task.checkCancellation()
                 await progress(index + 1, catalog.choices.count)
                 let id = chat.id, legacy = chat.record.legacy
-                var messages: [HistoryObject] = []
+                var messages: [Archive.Message] = []
                 func append(_ item: HistoryObject) throws {
                     guard let message = Self.message(item) else { return }
                     bytes += message.text.utf8.count
                     guard bytes <= 64 * 1024 * 1024 else { throw PrismError.historySize }
-                    messages.append(["role": message.role, "text": message.text])
+                    messages.append(.init(role: message.role, text: message.text))
                 }
                 if !legacy {
                     try await session.pages("thread/items/list", [
@@ -128,16 +132,11 @@ extension CodexRuntime {
                         for item in items { try append(item) }
                     }
                 }
-                if messages.isEmpty { empty += 1 }
-                threads.append(["id": id, "title": chat.title, "updated": Int(chat.updated.timeIntervalSince1970),
-                                "cwd": chat.record.cwd, "project": chat.record.projectID,
-                                "archived": chat.archived, "messages": messages])
+                threads.append(.init(id: id, title: chat.title, cwd: chat.record.cwd, project: chat.record.projectID,
+                                     updated: Int(chat.updated.timeIntervalSince1970), archived: chat.archived, messages: messages))
             }
             try Task.checkCancellation()
-            let data = try Self.historyFile(["version": 1, "projects": projects, "chats": threads], password: password)
-            try Task.checkCancellation()
-            try PrivateFile.write(data, to: url, replacing: previous, limit: 65 * 1024 * 1024)
-            return HistoryExport(chats: threads.count, projects: projects.count, empty: empty)
+            return Archive(version: 1, projects: catalog.projects, chats: threads)
         }
     }
 
@@ -160,8 +159,10 @@ extension CodexRuntime {
         }
     }
 
-    private static func historyFile(_ archive: HistoryObject, password: String) throws -> Data {
-        var body = try JSONSerialization.data(withJSONObject: archive, options: [.withoutEscapingSlashes])
+    private static func historyFile(_ archive: Archive, password: String) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        var body = try encoder.encode(archive)
         defer { body.resetBytes(in: 0..<body.count) }
         guard body.count <= 64 * 1024 * 1024 else { throw PrismError.historySize }
         return try Transfer.encrypt(body, password: password, magic: Data("PRHST\u{1}".utf8))

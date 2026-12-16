@@ -10,3 +10,6 @@ Desktop/**/obj/
 
 *.prism
 *.prismhistory
+
+*.prismsync
+__pycache__/

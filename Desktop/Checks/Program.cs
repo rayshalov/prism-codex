@@ -15,13 +15,21 @@ if (args.Contains("--windows-desktop")) await WindowsFixture.CheckSwitch();
 
 if (args.Contains("app-server")) { Server(); return; }
 
-if (args is ["--history-export" or "--history-import", var testHome, var archivePath])
+if (args is ["--history-export" or "--history-import" or "--sync", var testHome, var archivePath])
 {
     var parent = Path.GetDirectoryName(testHome)!;
     if (!File.Exists(Path.Combine(parent, ".prism-history-test")) || File.Exists(Path.Combine(testHome, "auth.json")))
         throw new Exception("Isolated test home required");
     var runtime = new Codex(testHome);
     const string historyPass = "Test Unicode перенос 🔒";
+    if (args[0] == "--sync")
+    {
+        var report = await runtime.SyncChats(archivePath, Path.Combine(parent, "destination"),
+            Environment.GetEnvironmentVariable("PRISM_TEST_PASSWORD") ?? historyPass,
+            () => Environment.GetEnvironmentVariable("PRISM_TEST_BUSY") == null, default);
+        Console.WriteLine($"sync {report.Added} {report.Extended} {report.Conflicts} {report.Pending}");
+        return;
+    }
     HistoryScope scope = Environment.GetEnvironmentVariable("PRISM_TEST_SELECTION") switch
     {
         null => new HistoryScope.All(),
@@ -157,6 +165,15 @@ try
     await Reject(() => client.ExportHistory(historyFile, phrase, (_, _) => { }, default, new HistoryScope.Current()),
         "current account filter excludes unrelated local history");
     Check(!File.Exists(historyFile), "empty scope leaves no archive");
+    var cloud = Directory.CreateDirectory(Path.Combine(root, "drive")).FullName;
+    var receiver = new Codex(Path.Combine(root, "receiver"), () => [new(Environment.ProcessPath!, true)]);
+    var sent = await client.SyncChats(cloud, root, phrase, () => true, default);
+    Check(sent.Sent == 1 && Directory.GetFiles(cloud, "*.prismsync").Length == 1, "encrypted sync snapshot");
+    await Reject(() => receiver.SyncChats(cloud, root, "wrong passphrase", () => true, default), "sync rejects another key");
+    var deferred = await receiver.SyncChats(cloud, root, phrase, () => false, default);
+    Check(deferred.Pending == 1 && deferred.Added == 0, "sync waits for idle Codex");
+    var received = await receiver.SyncChats(cloud, root, phrase, () => true, default);
+    Check(received.Added == 1, "new sync chat placed in local workspace");
     static string Touch(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -307,9 +324,18 @@ static void Server()
             case "project/list": Send(new { id, result = new { data = Array.Empty<object>() } }); break;
             case "thread/list":
                 var include = p!["currentAccountOnly"]!.GetValue<bool>() == false && !p["archived"]!.GetValue<bool>();
-                object[] rows = include ? [new { id = "other", name = "Other local chat" }] : [];
+                object[] rows = include && Path.GetFileName(folder) != "receiver"
+                    ? [new { id = "01912345-1234-7000-8000-0123456789ab", name = "Other local chat" }] : [];
                 Send(new { id, result = new { data = rows } });
                 break;
+            case "thread/turns/list":
+                var userItem = new { type = "userMessage", content = new[] { new { type = "text", text = "test message" } } };
+                Send(new { id, result = new { data = new[] { new { items = new[] { userItem } } } } });
+                break;
+            case "thread/read":
+                Send(new { id, result = new { thread = new { id = p!["threadId"].Text() } } });
+                break;
+            case "thread/name/set": Send(new { id, result = new { } }); break;
             case "config/read": Send(new { id, result = new { config = new { cli_auth_credentials_store = "file" } } }); break;
             case "account/read": Send(new { id, result = new { account = new { type = "chatgpt", email = "beta@example.com" } } }); break;
             case "account/login/start":

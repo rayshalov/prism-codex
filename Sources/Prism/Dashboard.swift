@@ -4,6 +4,7 @@ import SwiftUI
 
 struct Dashboard: View {
     @ObservedObject var model: AppModel
+    @State private var syncing = false
     @State private var transfer: TransferRequest?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -34,6 +35,13 @@ struct Dashboard: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await model.refresh() }
         }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                if !syncing && transfer == nil && NSApp.modalWindow == nil { model.automaticSync() }
+            }
+        }
+        .sheet(isPresented: $syncing) { SyncSheet(model: model).focusEntrance() }
         .sheet(item: $transfer) { item in TransferSheet(model: model, request: item).focusEntrance() }
         .sheet(item: $model.confirmation) { action in confirmationSheet(action).focusEntrance() }
     }
@@ -86,6 +94,8 @@ struct Dashboard: View {
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                     Spacer()
                     Menu {
+                        Button("Синхронизация чатов…") { syncing = true }
+                        Divider()
                         Button("Экспорт чатов и проектов…") {
                             transfer = TransferRequest.choose(exporting: true, profiles: [], history: true)
                         }

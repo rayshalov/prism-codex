@@ -52,7 +52,7 @@ struct Checks {
             return
         }
         do {
-            if CommandLine.arguments.count == 4 && ["--history-export","--history-import"].contains(CommandLine.arguments[1]) {
+            if CommandLine.arguments.count == 4 && ["--history-export","--history-import","--sync"].contains(CommandLine.arguments[1]) {
                 try await HistoryCheck.run()
                 return
             }

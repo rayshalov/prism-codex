@@ -21,13 +21,14 @@ internal sealed partial class Codex
     private static readonly JsonSerializerOptions ArchiveJson = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
     private sealed record Project(string Id, string Name, string[] Roots);
     private sealed record Message(string Role, string Text);
     private sealed record Chat(string Id, string Title, string Cwd, string Project, long Updated,
-        bool Archived, List<Message> Messages);
-    private sealed record Archive(int Version, List<Project> Projects, List<Chat> Chats);
+        bool Archived, List<Message> Messages, string? Root = null);
+    private sealed record Archive(int Version, List<Project> Projects, List<Chat> Chats, string? Device = null, string? Platform = null);
     private const string ReadError = "Не удалось прочитать всю историю. Обновите Codex и повторите экспорт.";
 
     private static async IAsyncEnumerable<JsonNode> Pages(Rpc rpc, string method, JsonObject parameters,
@@ -128,11 +129,23 @@ internal sealed partial class Codex
     {
         if (!path.EndsWith(".prismhistory", StringComparison.OrdinalIgnoreCase)) throw new PrismException("Нужен файл .prismhistory.");
         var previous = Files.Read(path, HistoryLimit);
+        var archive = await CollectHistory(scope ?? new HistoryScope.All(), progress, token);
+        var projects = archive.Projects;
+        var chats = archive.Chats;
+        if (chats.Count == 0 && projects.Count == 0) throw new PrismException("Codex не вернул локальных чатов и проектов.");
+        var plain = JsonSerializer.SerializeToUtf8Bytes(new Archive(1, projects, chats), ArchiveJson);
+        var encrypted = Transfer.Encrypt(plain, password, "PRHST\u0001"u8, 64 * 1024 * 1024 + 50);
+        token.ThrowIfCancellationRequested();
+        Files.Replace(path, previous, encrypted, HistoryLimit);
+        return $"История зашифрована. Чатов — {chats.Count}, проектов — {projects.Count}, без текста — {chats.Count(c => c.Messages.Count == 0)}.";
+    }
+
+    private async Task<Archive> CollectHistory(HistoryScope scope, Action<int, int> progress, CancellationToken token)
+    {
         using var rpc = Start(home, null, token);
         rpc.History = true;
         await rpc.Initialize(true);
-        var (projects, chats, paginated, _) = await LoadCatalog(rpc, scope ?? new HistoryScope.All(), token);
-        if (chats.Count == 0 && projects.Count == 0) throw new PrismException("Codex не вернул локальных чатов и проектов.");
+        var (projects, chats, paginated, _) = await LoadCatalog(rpc, scope, token);
         long bytes = 0;
         int n = 0;
         foreach (var chat in chats)
@@ -171,18 +184,18 @@ internal sealed partial class Codex
             }
         }
         token.ThrowIfCancellationRequested();
-        var plain = JsonSerializer.SerializeToUtf8Bytes(new Archive(1, projects, chats), ArchiveJson);
-        var encrypted = Transfer.Encrypt(plain, password, "PRHST\u0001"u8, 64 * 1024 * 1024 + 50);
-        token.ThrowIfCancellationRequested();
-        Files.Replace(path, previous, encrypted, HistoryLimit);
-        return $"История зашифрована. Чатов — {chats.Count}, проектов — {projects.Count}, без текста — {chats.Count(c => c.Messages.Count == 0)}.";
+        return new(1, projects, chats);
     }
 
     private static Archive ReadHistory(string path, string password)
     {
-        const string invalid = "Неверный формат истории Prism.";
         var data = Files.Read(path, HistoryLimit) ?? throw new PrismException("Файл не найден.");
-        var plain = Transfer.Decrypt(data, password, "PRHST\u0001"u8, HistoryLimit);
+        return DecodeArchive(Transfer.Decrypt(data, password, "PRHST\u0001"u8, HistoryLimit));
+    }
+
+    private static Archive DecodeArchive(byte[] plain)
+    {
+        const string invalid = "Неверный формат истории Prism.";
         try
         {
             var a = JsonSerializer.Deserialize<Archive>(plain, ArchiveJson);

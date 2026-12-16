@@ -11,7 +11,12 @@ enum HistoryCheck {
         let file = URL(fileURLWithPath: CommandLine.arguments[3])
         let runtime = try CodexRuntime.locate()
         let password = "Test Unicode перенос 🔒"
-        if CommandLine.arguments[1] == "--history-export" {
+        if CommandLine.arguments[1] == "--sync" {
+            let env = ProcessInfo.processInfo.environment
+            let result = try await runtime.syncChats(home: home, folder: file, workspace: parent.appendingPathComponent("destination"),
+                password: env["PRISM_TEST_PASSWORD"] ?? password, canImport: { env["PRISM_TEST_BUSY"] == nil })
+            print("sync", result.added, result.extended, result.conflicts, result.pending)
+        } else if CommandLine.arguments[1] == "--history-export" {
             let scope: HistoryScope
             switch ProcessInfo.processInfo.environment["PRISM_TEST_SELECTION"] {
             case nil: scope = .all

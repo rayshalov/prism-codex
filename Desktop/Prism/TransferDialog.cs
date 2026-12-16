@@ -15,6 +15,7 @@ internal sealed partial class Dashboard
         var tools = Stack(8, true);
         var history = ActionButton("История  ▾", () => { });
         var menu = new HistoryMenu();
+        menu.Add("Синхронизация чатов…", SyncDialog);
         menu.Add("Экспорт чатов и проектов…", () => ChooseTransfer(true, true));
         menu.Add("Импорт чатов и проектов…", () => ChooseTransfer(false, true));
         history.Flyout = menu;

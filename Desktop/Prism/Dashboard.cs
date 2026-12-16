@@ -55,7 +55,7 @@ internal sealed partial class Dashboard : Window
             limits["lab"] = new(new(91, now.AddHours(4)), new(47, now.AddDays(6)), "free");
         }
         ActualThemeVariantChanged += (_, _) => RenderPage(changeTheme: true);
-        Opened += (_, _) => { RenderPage(); if (!preview) { limitCache.Load(); Refresh(); timer.Start(); } Motion.Entrance(this); };
+        Opened += (_, _) => { RenderPage(); if (!preview) { limitCache.Load(); Refresh(); timer.Start(); StartSyncTimer(); } Motion.Entrance(this); };
         Activated += (_, _) =>
         {
             if (preview || !timer.IsEnabled || lastAuth == null || store.AuthModified == lastAuth) return;
@@ -80,7 +80,7 @@ internal sealed partial class Dashboard : Window
             else RenderPage();
         };
         if (!preview) expiry.Start();
-        Closed += (_, _) => expiry.Stop();
+        Closed += (_, _) => { expiry.Stop(); syncTimer.Stop(); };
         timer.Tick += (_, _) => { if (IsActive && operation == null) Refresh(); };
         Closing += (_, e) =>
         {

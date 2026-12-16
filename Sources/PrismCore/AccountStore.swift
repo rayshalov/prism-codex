@@ -17,7 +17,7 @@ public struct Snapshot: Sendable {
     public let activeUnsupported: Bool
 }
 
-private final class Lease {
+final class Lease {
     let fd: Int32
     init(at path: URL) throws {
         try PrivateFile.makeDirectory(path.deletingLastPathComponent())

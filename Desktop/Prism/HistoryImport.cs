@@ -101,7 +101,7 @@ internal sealed partial class Codex
     }
 
     // Create a new text-only rollout. Indexing and changes to project membership go through Codex.
-    private static void InstallChat(string home, Chat chat, string cwd)
+    private static string InstallChat(string home, Chat chat, string cwd, string? extendPath = null, byte[]? previous = null)
     {
         var id = chat.Id.ToLowerInvariant();
         var date = chat.Updated == 0 ? DateTimeOffset.UtcNow : DateTimeOffset.FromUnixTimeSeconds(chat.Updated);
@@ -112,8 +112,8 @@ internal sealed partial class Codex
             dir = Path.Combine(dir, component);
             Files.DirectoryFor(dir);
         }
-        var path = Path.Combine(dir, $"rollout-{timestamp[..19].Replace(':', '-')}-{id}.jsonl");
-        var temp = Path.Combine(dir, $".prism-{Guid.NewGuid():N}");
+        var path = extendPath ?? Path.Combine(dir, $"rollout-{timestamp[..19].Replace(':', '-')}-{id}.jsonl");
+        var temp = Path.Combine(Path.GetDirectoryName(path)!, $".prism-{Guid.NewGuid():N}");
         try
         {
             using (var file = Files.CreatePrivate(temp))
@@ -123,7 +123,8 @@ internal sealed partial class Codex
                     JsonSerializer.Serialize(file, new { timestamp, type, payload }, ArchiveJson);
                     file.WriteByte(10);
                 }
-                Line("session_meta", new
+                if (previous != null) file.Write(previous);
+                else Line("session_meta", new
                 {
                     id,
                     cwd,
@@ -165,7 +166,10 @@ internal sealed partial class Codex
                 Finish();
                 file.Flush(true);
             }
-            File.Move(temp, path, false);
+            if (previous != null && Files.Read(path, 192 * 1024 * 1024)?.SequenceEqual(previous) != true)
+                throw new PrismException("Чат изменился во время синхронизации. Повторите попытку.");
+            File.Move(temp, path, previous != null);
+            return path;
         }
         finally { File.Delete(temp); }
     }

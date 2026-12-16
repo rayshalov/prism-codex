@@ -1,24 +1,31 @@
 import Foundation
 import Darwin
 
-private struct Archive: Decodable {
-    struct Project: Decodable { let id: String; let name: String; let roots: [String] }
-    struct Message: Decodable { let role: String; let text: String }
-    struct Chat: Decodable {
+struct Archive: Codable, Sendable {
+    struct Project: Codable, Sendable { let id: String; let name: String; let roots: [String] }
+    struct Message: Codable, Sendable, Equatable { let role: String; let text: String }
+    struct Chat: Codable, Sendable {
         let id, title, cwd, project: String
         let updated: Int
         let archived: Bool
         let messages: [Message]
+        var root: String? = nil
     }
     let version: Int
     let projects: [Project]
     let chats: [Chat]
+    var device: String? = nil
+    var platform: String? = nil
 
     static func read(_ url: URL, password: String) throws -> Self {
         let limit = 65 * 1024 * 1024
         guard let data = try PrivateFile.read(url, limit: limit) else { throw PrismError.fileIO }
         var plain = try Transfer.decrypt(data, password: password, magic: Data("PRHST\u{1}".utf8), limit: limit)
         defer { plain.resetBytes(in: 0..<plain.count) }
+        return try decode(plain)
+    }
+
+    static func decode(_ plain: Data) throws -> Self {
         guard let value = try? JSONDecoder().decode(Self.self, from: plain), value.version == 1,
               Set(value.projects.map(\.id)).count == value.projects.count,
               Set(value.chats.map { $0.id.lowercased() }).count == value.chats.count,
@@ -44,7 +51,7 @@ extension CodexRuntime {
         return try await connected(home: home, mode: .history) { session in
             var existing = Set<String>()
             for archived in [false, true] {
-                try await session.pages("thread/list", ["limit": 50, "modelProviders": [String](), "archived": archived]) {
+                try await session.pages("thread/list", ["limit": 50, "modelProviders": [String](), "archived": archived, "currentAccountOnly": false]) {
                     if let id = $0["id"] as? String { existing.insert(id.lowercased()) }
                 }
             }
@@ -141,8 +148,9 @@ extension CodexRuntime {
         return dir
     }
 
-    // Only create fresh rollouts. Codex owns indexing, project associations, names and archival.
-    private static func install(_ chat: Archive.Chat, home: URL, cwd: URL) throws {
+    // Import creates fresh rollouts. Only sync may supply a verified local prefix.
+    @discardableResult
+    static func install(_ chat: Archive.Chat, home: URL, cwd: URL, extending: (URL, Data)? = nil) throws -> URL {
         let id = chat.id.lowercased()
         let date = chat.updated == 0 ? Date.now : Date(timeIntervalSince1970: Double(chat.updated))
         let iso = ISO8601DateFormatter()
@@ -153,8 +161,8 @@ extension CodexRuntime {
             dir.appendPathComponent(component, isDirectory: true)
             try PrivateFile.makeDirectory(dir)
         }
-        let file = dir.appendingPathComponent("rollout-\(stamp.prefix(19).replacingOccurrences(of: ":", with: "-"))-\(id).jsonl")
-        let temp = dir.appendingPathComponent(".prism-" + UUID().uuidString)
+        let file = extending?.0 ?? dir.appendingPathComponent("rollout-\(stamp.prefix(19).replacingOccurrences(of: ":", with: "-"))-\(id).jsonl")
+        let temp = file.deletingLastPathComponent().appendingPathComponent(".prism-" + UUID().uuidString)
         let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PrismError.unsafeFile }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -165,8 +173,12 @@ extension CodexRuntime {
             bytes.append(10)
             try handle.write(contentsOf: bytes)
         }
-        try line("session_meta", ["id": id, "cwd": cwd.path, "timestamp": stamp, "originator": "prism_switch",
+        if let (_, previous) = extending {
+            try handle.write(contentsOf: previous)
+        } else {
+            try line("session_meta", ["id": id, "cwd": cwd.path, "timestamp": stamp, "originator": "prism_switch",
                                   "source": "vscode", "cli_version": "0.0.0", "model_provider": "openai", "history_mode": "legacy"])
+        }
         var turn: String?
         func finish() throws {
             if let turn = turn { try line("event_msg", ["type": "task_complete", "turn_id": turn]) }
@@ -188,6 +200,12 @@ extension CodexRuntime {
         }
         try finish()
         try handle.synchronize()
-        guard renamex_np(temp.path, file.path, UInt32(RENAME_EXCL)) == 0 else { throw PrismError.changed }
+        if let (_, previous) = extending {
+            guard try PrivateFile.read(file, limit: 192 * 1024 * 1024) == previous,
+                  Darwin.rename(temp.path, file.path) == 0 else { throw PrismError.changed }
+        } else {
+            guard renamex_np(temp.path, file.path, UInt32(RENAME_EXCL)) == 0 else { throw PrismError.changed }
+        }
+        return file
     }
 }
