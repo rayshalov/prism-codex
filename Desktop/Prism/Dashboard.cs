@@ -428,22 +428,21 @@ internal sealed partial class Dashboard : Window
             foreach (var id in limits.Keys.Except(sessions.Select(s => s.Profile.Id)).ToArray()) limits.Remove(id);
             foreach (var id in sessions.Select(s => s.Profile.Id))
                 if (!limits.ContainsKey(id)) limits[id] = limitCache.Update(id, null, null, DateTimeOffset.UtcNow);
+            limitIssues.Clear();
             message = "Обновляю лимиты…";
             RenderPage();
-            limitIssues.Clear();
-            var failures = 0;
             string? warning = null;
             if (active == null && !unsupported)
             {
                 try
                 {
-                    var current = await Task.Run(() => runtime.ReadCurrent(cts.Token));
+                    var current = await LimitRefresh.Read(() => Task.Run(() => runtime.ReadCurrent(cts.Token)), cts.Token);
                     if (current.Profile != null)
                     {
                         readOnly = true;
                         active = current.Profile;
                         if (current.Limits != null) limits[active.Id] = current.Limits;
-                        else failures++;
+                        else limitIssues[active.Id] = current.Issue ?? "Codex не вернул лимиты.";
                         RenderPage();
                     }
                 }
@@ -459,17 +458,15 @@ internal sealed partial class Dashboard : Window
                     var last = limits.GetValueOrDefault(id);
                     try
                     {
-                        var usage = await Task.Run(() => runtime.Limits(session, cts.Token));
+                        var usage = await LimitRefresh.Read(() => Task.Run(() => runtime.Limits(session, cts.Token)), cts.Token);
                         limits[id] = limitCache.Update(id, usage, last?.Plan, DateTimeOffset.UtcNow);
                         if (limits[id].Stale)
                         {
-                            failures++;
                             limitIssues[id] = "Codex вернул неполные данные о лимитах.";
                         }
                     }
                     catch (Exception error) when (!cts.IsCancellationRequested)
                     {
-                        failures++;
                         limitIssues[id] = error switch
                         {
                             PrismException known => known.Message,
@@ -487,11 +484,6 @@ internal sealed partial class Dashboard : Window
             message = completion?.Invoke() ?? "";
             if (readOnly && completion == null) message = "Вход доступен только для просмотра. Для переключения нужен файловый режим Codex.";
             if (warning != null) message += " " + warning;
-            else if (failures > 0) message += runtime.Source == null
-                ? " Не удалось запустить Codex Desktop или CLI."
-                : limitIssues.Count > 0 && limitIssues.Values.Distinct().Count() == 1
-                    ? $" Не обновлено: {failures}. {limitIssues.Values.First()}"
-                    : " Не все лимиты обновлены. Наведи курсор на шкалу для подробностей.";
         }
         catch (OperationCanceledException) { message = "Операция отменена."; }
         catch (PrismException ex) { message = ex.Message; }

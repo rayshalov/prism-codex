@@ -146,11 +146,20 @@ internal sealed partial class Dashboard
         var usage = limits.GetValueOrDefault(profile.Id);
         var bars = Row(large ? "*,32,*" : "*,20,*", Meter(profile.Id, "5 ч", usage?.Hours, large, false),
             new Border(), Meter(profile.Id, "Неделя", usage?.Week, large, true));
-        if (usage?.Stale == true)
+        var issue = limitIssues.GetValueOrDefault(profile.Id);
+        if (usage?.Stale == true || issue != null)
         {
-            bars.Opacity = 0.65;
-            ToolTip.SetTip(bars, limitIssues.GetValueOrDefault(profile.Id, "") + " ≈ — сохранённые данные. Прочерк — нет актуальных данных.");
+            bars.Opacity = 0.73;
+            ToolTip.SetTip(bars, issue ?? "Показаны последние полученные данные.");
         }
-        return bars;
+        if (!large) return bars;
+        var panel = Stack(5);
+        panel.Children.Add(bars);
+        var notice = LimitRefresh.Notice(large, usage, issue);
+        var note = Text(notice ?? "", 10, false, Muted);
+        note.Height = 13;
+        if (notice != null) ToolTip.SetTip(note, issue);
+        panel.Children.Add(note);
+        return panel;
     }
 }

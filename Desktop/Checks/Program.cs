@@ -106,6 +106,32 @@ if (OperatingSystem.IsWindows())
     Check(!Directory.Exists(busy.Path), "deferred cleanup completes when Git releases file");
 }
 
+{
+    int attempts = 0;
+    var value = await LimitRefresh.Read(() => ++attempts == 1
+        ? Task.FromException<int>(new PrismException("timeout", temporary: true))
+        : Task.FromResult(5), default);
+    Check(value == 5 && attempts == 2, "one retry after temporary failure");
+    attempts = 0;
+    await Reject(() => LimitRefresh.Read<int>(() =>
+    {
+        attempts++;
+        throw new PrismException("reauthentication");
+    }, default), "surface explicit reauthentication");
+    Check(attempts == 1, "no retry for reauthentication");
+    attempts = 0;
+    await Reject(() => LimitRefresh.Read<int>(() =>
+    {
+        attempts++;
+        throw new PrismException("timeout", temporary: true);
+    }, default), "persistent failure returned");
+    Check(attempts == 2, "retry bounded");
+    Check(LimitRefresh.Notice(false, null, "error") == null, "inactive card has no warning label");
+    Check(LimitRefresh.Notice(true, null, "error") == "error", "active card displays reason");
+    var previous = new Usage(new(25, null), null, null, true);
+    Check(LimitRefresh.Notice(true, previous, "error")?.Contains("последние") == true, "cached active limits use neutral notice");
+}
+
 var workspace = new TemporaryWorkspace();
 var pack = Directory.CreateDirectory(Path.Combine(workspace.Path, ".tmp", ".git", "objects", "pack"));
 foreach (var extension in new[] { "idx", "pack", "rev" })

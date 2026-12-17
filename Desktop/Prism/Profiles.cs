@@ -5,7 +5,10 @@ using System.Text.Json.Nodes;
 
 namespace Prism;
 
-internal sealed class PrismException(string message) : Exception(message);
+internal sealed class PrismException(string message, bool temporary = false) : Exception(message)
+{
+    internal bool Temporary { get; } = temporary;
+}
 
 internal static class Json
 {
@@ -67,7 +70,7 @@ internal record Usage(Limit? Hours, Limit? Week, string? Plan, bool Stale = fals
         var legacy = result["rateLimits"];
         if (legacy?["limitId"].Text() is not (null or "codex")) legacy = null;
         var bucket = result["rateLimitsByLimitId"]?["codex"] ?? legacy;
-        if (bucket == null) throw new PrismException("Codex не вернул лимиты.");
+        if (bucket == null) throw new PrismException("Codex не вернул лимиты.", temporary: true);
         Limit? hours = null, week = null;
         foreach (var key in new[] { "primary", "secondary" })
         {

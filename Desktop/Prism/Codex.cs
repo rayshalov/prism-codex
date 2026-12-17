@@ -51,11 +51,11 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
     internal Task Check() => Run(null, _ => Task.FromResult(true), default);
 
     // When no file exists, let Codex read its own login. Never export a keyring session.
-    internal Task<(Profile? Profile, Usage? Limits)> ReadCurrent(CancellationToken token) =>
-        Run<(Profile?, Usage?)>(null, async rpc =>
+    internal Task<(Profile? Profile, Usage? Limits, string? Issue)> ReadCurrent(CancellationToken token) =>
+        Run<(Profile?, Usage?, string?)>(null, async rpc =>
         {
             var account = (await rpc.Request("account/read", new { refreshToken = false }))["account"];
-            if (account?["type"].Text() != "chatgpt") return (null, null);
+            if (account?["type"].Text() != "chatgpt") return (null, null, null);
             var email = account["email"].Text();
             var workspace = account["accountId"].Text() ?? account["chatgptAccountId"].Text();
             var profile = new Profile("current", workspace ?? "", email?.Split('@')[0] ?? "Аккаунт Codex",
@@ -64,10 +64,10 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
             {
                 var result = await rpc.Request("account/rateLimits/read", new { });
                 if (workspace != null && result["accountId"].Text() is string id && workspace != id)
-                    return (profile, null);
-                return (profile, Usage.Parse(result));
+                    return (profile, null, "Лимиты другого аккаунта.");
+                return (profile, Usage.Parse(result), null);
             }
-            catch (PrismException) { return (profile, null); }
+            catch (PrismException error) when (!error.Temporary) { return (profile, null, error.Message); }
         }, token, requireFile: false);
 
     internal Task Verify(Profile expected) => Run(null, async rpc =>
@@ -189,7 +189,7 @@ internal sealed class Rpc : IDisposable
                 if (JsonNode.Parse(line) is not JsonObject node) continue;
                 var method = node["method"].Text();
                 if (method == "account/chatgptAuthTokens/refresh")
-                    throw new PrismException("Обновите вход в аккаунт для проверки лимитов.");
+                    throw new PrismException("Для обновления лимитов нужен свежий вход в этот аккаунт.");
                 if (method == "account/login/completed")
                 {
                     loginComplete = node["params"];
@@ -201,9 +201,9 @@ internal sealed class Rpc : IDisposable
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            throw new PrismException("Превышено время ожидания Codex.");
+            throw new PrismException("Превышено время ожидания Codex.", temporary: true);
         }
-        throw new PrismException("Codex завершился без ответа.");
+        throw new PrismException("Codex завершился без ответа.", temporary: true);
     }
 
     public void Dispose()
