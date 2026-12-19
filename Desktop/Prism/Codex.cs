@@ -98,6 +98,48 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
         return Session.Parse(data);
     }, token);
 
+    internal Task<Usage> ActiveLimits(Profile expected, CancellationToken token) =>
+        Run(null, rpc => ReadProfileLimits(rpc, expected, false), token);
+
+    internal async Task<Usage> SavedLimits(Store store, Session session, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return await store.WithSavedProfile(session, async directory =>
+        {
+            using var rpc = Start(directory, "file", token);
+            await rpc.Initialize(false);
+            try { return await ReadProfileLimits(rpc, session.Profile, false); }
+            catch (RenewalRequired)
+            {
+                return await ReadProfileLimits(rpc, session.Profile, true);
+            }
+        });
+    }
+
+    private static async Task<Usage> ReadProfileLimits(Rpc rpc, Profile expected, bool renew)
+    {
+        void CheckCurrent()
+        {
+            if (Files.Read(Path.Combine(rpc.Directory, "auth.json")) is not byte[] data ||
+                Session.Parse(data).Profile.Id != expected.Id)
+                throw new PrismException("Аккаунт Codex изменился. Обновите список.");
+        }
+
+        CheckCurrent();
+        var account = (await rpc.Request("account/read", new { refreshToken = renew }))["account"];
+        var workspace = account?["accountId"].Text() ?? account?["chatgptAccountId"].Text();
+        if (account?["type"].Text() != "chatgpt" ||
+            (expected.Email != null && !string.Equals(expected.Email, account["email"].Text(), StringComparison.OrdinalIgnoreCase)) ||
+            (workspace != null && workspace != expected.Workspace))
+            throw new PrismException("Codex не подтвердил текущий аккаунт.");
+
+        var result = await rpc.Request("account/rateLimits/read", new { });
+        CheckCurrent();
+        if (result["accountId"].Text() is string accountId && accountId != expected.Workspace)
+            throw new PrismException("Лимиты другого аккаунта.");
+        return Usage.Parse(result);
+    }
+
     internal Task<Usage> Limits(Session session, CancellationToken token) => Run("ephemeral", async rpc =>
     {
         var login = await rpc.Request("account/login/start", new
@@ -189,14 +231,24 @@ internal sealed class Rpc : IDisposable
                 if (JsonNode.Parse(line) is not JsonObject node) continue;
                 var method = node["method"].Text();
                 if (method == "account/chatgptAuthTokens/refresh")
-                    throw new PrismException("Для обновления лимитов нужен свежий вход в этот аккаунт.");
+                    throw new RenewalRequired();
                 if (method == "account/login/completed")
                 {
                     loginComplete = node["params"];
                     if (id == null && loginComplete != null) return loginComplete;
                 }
                 if (id != null && method == null && node["id"].Number() == id)
-                    return node["result"] ?? throw new PrismException("Codex отклонил запрос. Проверьте версию Codex и вход.");
+                {
+                    if (node["result"] is JsonNode result) return result;
+                    var message = node["error"]?["message"].Text() ?? "";
+                    if (message.Contains("refresh token", StringComparison.OrdinalIgnoreCase) &&
+                        (message.Contains("revoked", StringComparison.OrdinalIgnoreCase) ||
+                         message.Contains("sign in again", StringComparison.OrdinalIgnoreCase)))
+                        throw new PrismException("Codex не может продлить сессию. Войдите в этот аккаунт заново через «Добавить».");
+                    if (message.Contains("401") || message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+                        throw new RenewalRequired();
+                    throw new PrismException("Codex отклонил запрос. Проверьте версию Codex и вход.");
+                }
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)

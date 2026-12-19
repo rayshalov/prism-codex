@@ -5,7 +5,9 @@ using System.Text.Json.Nodes;
 
 namespace Prism;
 
-internal sealed class PrismException(string message, bool temporary = false) : Exception(message)
+internal sealed class RenewalRequired() : PrismException("Codex запросил обновление доступа к лимитам.");
+
+internal class PrismException(string message, bool temporary = false) : Exception(message)
 {
     internal bool Temporary { get; } = temporary;
 }

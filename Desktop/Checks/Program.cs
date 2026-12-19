@@ -184,6 +184,19 @@ try
     var first = Fixture("alpha");
     var fresh = Fixture("alpha", "fresh");
     var second = Fixture("beta");
+    var isolatedHome = Path.Combine(root, "background-home");
+    var isolatedStore = new Store(isolatedHome, Path.Combine(root, "background-store"), new TestProtection());
+    var isolatedClient = new Codex(isolatedHome, () => [new(Environment.ProcessPath!, true)]);
+    var outdated = Fixture("beta", "expired");
+    isolatedStore.Import(outdated);
+    var activePath = Path.Combine(isolatedHome, "auth.json");
+    File.WriteAllBytes(activePath, first.Data);
+    var renewed = await isolatedClient.SavedLimits(isolatedStore, outdated, default);
+    Check(renewed.Hours?.Remaining == 64 && isolatedStore.Snapshot().Profiles.Single().Access == "fake-renewed",
+        "renew inactive limits in isolated home");
+    Check(File.ReadAllBytes(activePath).SequenceEqual(first.Data), "background renewal preserves active login");
+    await Reject(() => isolatedStore.WithSavedProfile(outdated, _ => Task.FromResult(renewed)),
+        "stale snapshot cannot overwrite newer login");
     var client = new Codex(home, () => [new(Environment.ProcessPath!, true), new(Environment.ProcessPath!, false)]);
     var catalog = await client.HistoryChoices(default);
     Check(catalog is [{ Title: "Other local chat" }], "picker includes chats outside the current account");
@@ -300,6 +313,12 @@ try
         "reopened desktop blocked under store lock");
     Check(File.ReadAllBytes(auth).SequenceEqual(fresh.Data), "guard did not replace active login");
     await store.Switch(second.Profile.Id, client.Verify);
+    var currentLimits = await client.ActiveLimits(second.Profile, default);
+    Check(currentLimits.Hours?.Remaining == 64 && File.ReadAllBytes(auth).SequenceEqual(second.Data),
+        "current limits use Codex login without switching");
+    await Reject(() => client.ActiveLimits(first.Profile, default), "reject current limits for a different profile");
+    await Reject(() => client.ActiveLimits(second.Profile with { Email = "other@example.com" }, default),
+        "reject current limits when Codex reports a different email");
     var snapshot = store.Snapshot();
     Check(snapshot.Active?.Profile.Id == second.Profile.Id && snapshot.Profiles.Any(s => s.Data.SequenceEqual(fresh.Data)),
         "verified switch preserves latest credentials");
@@ -377,7 +396,22 @@ static void Server()
                 break;
             case "thread/name/set": Send(new { id, result = new { } }); break;
             case "config/read": Send(new { id, result = new { config = new { cli_auth_credentials_store = "file" } } }); break;
-            case "account/read": Send(new { id, result = new { account = new { type = "chatgpt", email = "beta@example.com" } } }); break;
+            case "account/read":
+                if (p?["refreshToken"]?.GetValue<bool>() == false &&
+                    File.Exists(Path.Combine(folder, "auth.json")) &&
+                    Session.Parse(File.ReadAllBytes(Path.Combine(folder, "auth.json"))).Access == "fake-expired")
+                {
+                    Send(new { id, error = new { message = "401 Unauthorized" } });
+                    break;
+                }
+                if (p?["refreshToken"]?.GetValue<bool>() == true)
+                {
+                    var loginPath = Path.Combine(folder, "auth.json");
+                    if (Session.Parse(File.ReadAllBytes(loginPath)).Access != "fake-expired") return;
+                    File.WriteAllBytes(loginPath, Fixture("beta", "renewed").Data);
+                }
+                Send(new { id, result = new { account = new { type = "chatgpt", email = "beta@example.com" } } });
+                break;
             case "account/login/start":
                 if (p?["type"].Text() == "chatgpt")
                 {

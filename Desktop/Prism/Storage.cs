@@ -193,6 +193,46 @@ internal sealed class Store(string home, string root, IProtection protection)
         Save(original, list);
     }
 
+    internal async Task<Usage> WithSavedProfile(Session expected, Func<string, Task<Usage>> read)
+    {
+        var id = expected.Profile.Id;
+        Files.DirectoryFor(root);
+        using var guard = File.Open(Path.Combine(root, "usage-" + id + ".lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        void ValidateOrSave(Session? updated)
+        {
+            using var lease = Lock();
+            var data = Files.Read(vault, MaxVault);
+            var profiles = Load(data);
+            int index = profiles.FindIndex(item => item.Profile.Id == id);
+            if (index < 0 || !profiles[index].Data.SequenceEqual(expected.Data) ||
+                CurrentSession()?.Profile.Id == id)
+                throw new PrismException("Вход изменился. Обновите список аккаунтов.");
+            if (updated == null) return;
+            if (updated.Profile.Id != id) throw new PrismException("Codex вернул другой аккаунт.");
+            if (updated.Data.SequenceEqual(expected.Data)) return;
+            profiles[index] = updated;
+            Save(data, profiles);
+        }
+
+        ValidateOrSave(null);
+        using var workspace = new TemporaryWorkspace(deferCleanup: true);
+        var path = Path.Combine(workspace.Path, "auth.json");
+        using (var stream = Files.CreatePrivate(path)) stream.Write(expected.Data);
+        try
+        {
+            return await read(workspace.Path);
+        }
+        finally
+        {
+            try
+            {
+                if (Files.Read(path) is byte[] bytes) ValidateOrSave(Session.Parse(bytes));
+            }
+            finally { File.Delete(path); }
+        }
+    }
+
     internal DateTime AuthModified
     {
         get

@@ -76,12 +76,12 @@ internal sealed partial class Dashboard : Window
                 changed = true;
             }
             if (!changed) return;
-            if (IsActive && operation == null) Refresh();
+            if ((OperatingSystem.IsWindows() || IsActive) && operation == null) Refresh();
             else RenderPage();
         };
         if (!preview) expiry.Start();
         Closed += (_, _) => { expiry.Stop(); syncTimer.Stop(); };
-        timer.Tick += (_, _) => { if (IsActive && operation == null) Refresh(); };
+        timer.Tick += (_, _) => { if ((OperatingSystem.IsWindows() || IsActive) && operation == null) Refresh(); };
         Closing += (_, e) =>
         {
             if (switching) { e.Cancel = true; return; }
@@ -458,7 +458,12 @@ internal sealed partial class Dashboard : Window
                     var last = limits.GetValueOrDefault(id);
                     try
                     {
-                        var usage = await LimitRefresh.Read(() => Task.Run(() => runtime.Limits(session, cts.Token)), cts.Token);
+                        var useCurrent = OperatingSystem.IsWindows() && state.Active?.Profile.Id == id;
+                        var usage = await LimitRefresh.Read(() => Task.Run(() => useCurrent
+                            ? runtime.ActiveLimits(session.Profile, cts.Token)
+                            : OperatingSystem.IsWindows()
+                                ? runtime.SavedLimits(store, session, cts.Token)
+                                : runtime.Limits(session, cts.Token)), cts.Token);
                         limits[id] = limitCache.Update(id, usage, last?.Plan, DateTimeOffset.UtcNow);
                         if (limits[id].Stale)
                         {
