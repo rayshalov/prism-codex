@@ -46,8 +46,10 @@ struct LimitDisplay {
     let limits: UsageLimits?
     let plan: String?
     let error: String?
+    let needsLogin: Bool
 
-    init(limits: UsageLimits?, previousPlan: String? = nil, error: String? = nil) {
+    init(limits: UsageLimits?, previousPlan: String? = nil, error: String? = nil, needsLogin: Bool = false) {
+        self.needsLogin = needsLogin
         self.limits = limits
         self.plan = limits?.plan ?? previousPlan
         self.error = error
@@ -76,6 +78,7 @@ final class AppModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var usageTask: Task<Void, Never>?
     private var lastUsageAttempt = Date.distantPast
+    private let limitCache = "lastKnownLimitsV1"
 
     init(preview: Bool) {
         self.preview = preview
@@ -102,6 +105,13 @@ final class AppModel: ObservableObject {
             let appData = fs.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("Prism", isDirectory: true)
             store = AccountStore(home: home, root: appData)
+            if let data = UserDefaults.standard.data(forKey: limitCache),
+               let cached = try? JSONDecoder().decode([String: UsageLimits].self, from: data) {
+                usage = cached.compactMapValues { limits in
+                    guard let valid = limits.validWindows(at: .now) else { return nil }
+                    return LimitDisplay(limits: valid, error: "Последние полученные данные.")
+                }
+            }
         }
     }
 
@@ -232,8 +242,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addAccount() {
-        perform("Ожидаю входа в браузере…", cancellable: true) {
+    func addAccount(forLimits profile: Profile? = nil, renew: Profile? = nil) {
+        guard operation == nil, let browser = LoginBrowser.choose(for: (profile ?? renew)?.id) else { return }
+        let prompt = profile.map { "Вход для лимитов · \($0.identity.email ?? $0.identity.displayName) · только на этом Mac" }
+        perform(prompt ?? "Ожидаю входа в браузере…", cancellable: true) {
             guard let store = self.store else {
                 try await Task.sleep(nanoseconds: 450_000_000)
                 let example = AccountIdentity(workspace: UUID().uuidString, principal: "demo", email: "guest@example.com", name: "Гостевой аккаунт", plan: "free")
@@ -243,10 +255,21 @@ final class AppModel: ObservableObject {
             }
             let runtime = try CodexRuntime.locate()
             let credential = try await runtime.signIn { url in
-                await MainActor.run { NSWorkspace.shared.open(url) }
+                await browser.open(url)
             }
             try Task.checkCancellation()
-            _ = try await store.save(credential)
+            if let expected = profile ?? renew, credential.identity.id != expected.id {
+                self.show("Выбери тот же аккаунт и рабочее пространство. Вход не изменён.", error: true)
+                return
+            }
+            if let profile {
+                try await store.connectLimits(credential, id: profile.id)
+                browser.save(for: profile.id)
+                self.show("Лимиты подключены на этом Mac. Вход в Codex сохранён.")
+                return
+            }
+            try await store.saveBrowserLogin(credential)
+            browser.save(for: credential.identity.id)
             try await self.read(store)
             self.show("Аккаунт добавлен. Его можно выбрать в списке.")
         }
@@ -260,6 +283,7 @@ final class AppModel: ObservableObject {
             perform("Удаляю сохранённую сессию…") {
                 if let store = self.store {
                     try await store.remove(action.profile.id)
+                    LoginBrowser.forget(action.profile.id)
                     try await self.read(store)
                 } else {
                     self.profiles.removeAll { $0.id == action.profile.id }
@@ -304,7 +328,7 @@ final class AppModel: ObservableObject {
     }
 
     private func read(_ store: AccountStore) async throws {
-        let snapshot = try await store.snapshot()
+        let snapshot = try await store.snapshot(rememberKnown: true)
         profiles = snapshot.profiles
         active = snapshot.active
         unsupported = snapshot.activeUnsupported
@@ -338,7 +362,7 @@ final class AppModel: ObservableObject {
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(300)) }
             catch { return }
-            refreshUsage(force: false)
+            await refresh()
         }
     }
 
@@ -349,11 +373,21 @@ final class AppModel: ObservableObject {
         let ids = activeIDs + profiles.map(\.id).filter { !activeIDs.contains($0) }
         let currentIDs = Set(ids)
         usage = usage.filter { currentIDs.contains($0.key) }
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty else {
+            UserDefaults.standard.removeObject(forKey: limitCache)
+            return
+        }
         lastUsageAttempt = .now
         loadingUsage = currentIDs
         usageTask = Task {
-            defer { loadingUsage = []; usageTask = nil }
+            defer {
+                loadingUsage = []
+                usageTask = nil
+                let samples = usage.compactMapValues { $0.limits?.validWindows(at: .now) }
+                if let data = try? JSONEncoder().encode(samples) {
+                    UserDefaults.standard.set(data, forKey: limitCache)
+                }
+            }
             guard let runtime = try? CodexRuntime.locate() else {
                 for id in ids { usageFailed(id, .runtimeMissing) }
                 return
@@ -364,8 +398,12 @@ final class AppModel: ObservableObject {
                     guard !Task.isCancelled, let id = remaining.next() else { return }
                     group.addTask {
                         do {
-                            let credential = try await store.credentialForUsage(id)
-                            return (id, .success(try await runtime.usage(for: credential)))
+                            do {
+                                return (id, .success(try await store.usage(id, runtime: runtime)))
+                            } catch let error as PrismError where error.retryUsage {
+                                try await Task.sleep(nanoseconds: 750_000_000)
+                                return (id, .success(try await store.usage(id, runtime: runtime)))
+                            }
                         } catch {
                             return (id, .failure(error as? PrismError ?? .runtimeFailed))
                         }
@@ -383,7 +421,14 @@ final class AppModel: ObservableObject {
 
     private func finishUsage(_ id: String, _ result: Result<UsageLimits, PrismError>) {
         switch result {
-        case .success(let limits): usage[id] = LimitDisplay(limits: limits, previousPlan: usage[id]?.plan)
+        case .success(let limits):
+            let last = usage[id]
+            let samePlan = limits.plan == nil || limits.plan == last?.plan
+            let previous = samePlan ? last?.limits?.validWindows(at: .now) : nil
+            let display = UsageLimits(fiveHours: limits.fiveHours ?? previous?.fiveHours,
+                                      week: limits.week ?? previous?.week, plan: limits.plan)
+            let hint = display == limits ? nil : "Codex вернул неполные данные. Часть лимитов из кэша."
+            usage[id] = LimitDisplay(limits: display, previousPlan: last?.plan, error: hint)
         case .failure(let error): usageFailed(id, error)
         }
         loadingUsage.remove(id)
@@ -391,7 +436,11 @@ final class AppModel: ObservableObject {
 
     private func usageFailed(_ id: String, _ error: PrismError) {
         let last = usage[id]
-        usage[id] = LimitDisplay(limits: last?.limits, previousPlan: last?.plan, error: error.localizedDescription)
+        let login = error == .usageReauthentication
+        let saved = profiles.contains { $0.id == id }
+        let hint = login && !saved ? "Сохрани вход, чтобы подключить лимиты на этом Mac." : error.localizedDescription
+        usage[id] = LimitDisplay(limits: last?.limits?.validWindows(at: .now), previousPlan: last?.plan,
+                                 error: hint, needsLogin: login && saved)
     }
 
     private func message(_ error: Error) -> String {

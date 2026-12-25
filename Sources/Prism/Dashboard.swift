@@ -123,7 +123,8 @@ struct Dashboard: View {
                             ForEach(model.profiles) { profile in
                                 AccountRow(profile: profile, active: model.active?.id == profile.id,
                                            usage: model.usage[profile.id], loading: model.loadingUsage.contains(profile.id),
-                                           disabled: model.operation != nil, select: {
+                                           disabled: model.operation != nil,
+                                           connect: { model.addAccount(forLimits: profile) }, renew: { model.addAccount(renew: profile) }, select: {
                                     model.confirmation = Confirmation(operation: .activate, profile: profile)
                                 }, remove: {
                                     model.confirmation = Confirmation(operation: .remove, profile: profile)
@@ -336,6 +337,8 @@ private struct AccountRow: View {
     let usage: LimitDisplay?
     let loading: Bool
     let disabled: Bool
+    let connect: () -> Void
+    let renew: () -> Void
     let select: () -> Void
     let remove: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -367,24 +370,30 @@ private struct AccountRow: View {
                     Label("Активен", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent(scheme))
                         .frame(width: 91, height: 31)
-                    Spacer(minLength: 0)
                 } else {
-                    Button(action: select) {
-                        Text("Выбрать").font(.system(size: 12, weight: .semibold))
+                    let needsLogin = usage?.needsLogin == true
+                    Button(action: needsLogin ? renew : select) {
+                        Text(needsLogin ? "Войти" : "Выбрать")
+                            .font(.system(size: 12, weight: .semibold))
                             .frame(width: 91, height: 31)
                     }
-                    .buttonStyle(GlassButton()).disabled(disabled)
-                    Menu {
-                        Button("Удалить сохранённый вход", role: .destructive, action: remove)
-                    } label: {
-                        Image(systemName: "ellipsis").frame(width: 22)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .disabled(disabled)
-                    .accessibilityLabel("Действия с аккаунтом")
+                    .buttonStyle(GlassButton())
+                    .disabled(disabled || (needsLogin && loading))
+                    .help(needsLogin ? "Обновить сохранённый вход без переключения Codex." : "Переключить Codex на этот аккаунт.")
                 }
+                Menu {
+                    Button("Войти заново", action: renew)
+                    Button("Вход для лимитов", action: connect)
+                    Button("Браузер для входа…") { _ = LoginBrowser.choose(for: profile.id, editing: true) }
+                    if !active { Button("Удалить сохранённый вход", role: .destructive, action: remove) }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 22)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(disabled)
+                .accessibilityLabel("Действия с аккаунтом")
             }
             .frame(width: 125)
         }
@@ -414,7 +423,7 @@ private struct LimitStrip: View {
             }
             .opacity(usage?.error == nil ? 1 : 0.73)
             if expanded, let error = usage?.error {
-                Label(usage?.limits == nil ? error : "Не удалось обновить. Показаны последние полученные данные.",
+                Label(usage?.limits == nil ? error : "Показаны последние полученные данные.",
                       systemImage: "exclamationmark.circle")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary).help(error)
             } else if expanded && loading && usage == nil {

@@ -9,7 +9,15 @@ public enum PrismError: LocalizedError, Equatable {
     case runtimeMissing, runtimeFailed, timeout, browser, loginFailed, desktopBusy, desktopMissing
     case invalidArchive, weakPassword, syncPassword, archiveSize, transferRollback
     case historyEmpty, historyRead, historySize, historyImport, historySelection
-    case usageReauthentication
+    case usageReauthentication, usageResponse(String, Int)
+
+    public var retryUsage: Bool {
+        switch self {
+        case .timeout, .runtimeFailed: return true
+        case .usageResponse(_, let status): return status >= 500
+        default: return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -41,7 +49,11 @@ public enum PrismError: LocalizedError, Equatable {
         case .loginFailed: return "Вход не завершился. Попробуй добавить аккаунт ещё раз."
         case .desktopBusy: return "Codex или его CLI ещё работает. Заверши активные задачи и закрой его перед сменой."
         case .desktopMissing: return "Приложение Codex не найдено. Можно открыть его вручную после установки."
-        case .usageReauthentication: return "Для обновления лимитов нужен свежий вход в этот аккаунт."
+        case .usageResponse(let stage, let status):
+            let reason = status == 429 ? "Слишком много запросов. Повтори позже." :
+                (status == 403 ? "Сервис ограничил доступ." : "Запрос не выполнен.")
+            return "\(stage) · HTTP \(status). \(reason)"
+        case .usageReauthentication: return "Для лимитов нужен отдельный вход на этом устройстве."
         }
     }
 }
@@ -69,6 +81,17 @@ public struct Credential: Sendable {
     public let data: Data
     public let identity: AccountIdentity
     let accessToken: String
+    private let renewal: String
+    private let refreshed: Date?
+
+    func newer(than other: Credential) -> Bool {
+        guard identity.id == other.identity.id, let refreshed, let previous = other.refreshed else { return false }
+        return refreshed > previous
+    }
+
+    func sharesLogin(with other: Credential) -> Bool {
+        renewal == other.renewal || accessToken == other.accessToken
+    }
 
     public init(_ data: Data) throws {
         guard data.count <= PrivateFile.maximumBytes,
@@ -76,7 +99,7 @@ public struct Credential: Sendable {
               (json["auth_mode"] == nil || json["auth_mode"] as? String == "chatgpt"),
               let tokens = json["tokens"] as? [String: Any],
               let accessToken = Self.text(tokens["access_token"]),
-              Self.text(tokens["refresh_token"]) != nil,
+              let renewal = Self.text(tokens["refresh_token"]),
               let token = Self.text(tokens["id_token"]),
               let claims = Self.claims(token) else { throw PrismError.unsupportedCredential }
 
@@ -91,6 +114,12 @@ public struct Credential: Sendable {
 
         self.data = data
         self.accessToken = accessToken
+        self.renewal = renewal
+        let date = ISO8601DateFormatter()
+        date.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = json["last_refresh"] as? String ?? ""
+        refreshed = date.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
+            ?? (claims["iat"] as? Double).map { Date(timeIntervalSince1970: $0) }
         identity = AccountIdentity(workspace: workspace, principal: principal, email: email,
                                    name: Self.text(claims["name"]), plan: Self.text(auth?["chatgpt_plan_type"]))
     }

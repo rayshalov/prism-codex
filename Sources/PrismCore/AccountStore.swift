@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -51,10 +52,21 @@ public actor AccountStore {
         self.secrets = secrets
     }
 
-    public func snapshot() throws -> Snapshot {
+    public func snapshot(rememberKnown: Bool = false) throws -> Snapshot {
+        let lease = rememberKnown ? try Lease(at: lock) : nil
+        defer { withExtendedLifetime(lease) {} }
         let profiles = try readRegistry().profiles
         let bytes = try PrivateFile.read(auth)
-        let active = bytes.flatMap { try? Credential($0).identity }
+        let current = bytes.flatMap { try? Credential($0) }
+        let active = current?.identity
+        if rememberKnown, let current, profiles.contains(where: { $0.id == current.identity.id }) {
+            let id = current.identity.id
+            let previous = try secrets.load(id)
+            if previous != bytes, (try? previous.map { try Credential($0).newer(than: current) }) != true {
+                guard try PrivateFile.read(auth) == bytes else { throw PrismError.changed }
+                try secrets.save(current.data, id: id)
+            }
+        }
         return Snapshot(profiles: profiles, active: active, activeUnsupported: bytes != nil && active == nil)
     }
 
@@ -62,13 +74,23 @@ public actor AccountStore {
         let lease = try Lease(at: lock)
         defer { withExtendedLifetime(lease) {} }
         guard let bytes = try PrivateFile.read(auth) else { throw PrismError.noCredential }
-        return try register(Credential(bytes))
+        return try register(Credential(bytes), fromCurrent: true)
     }
 
     public func save(_ credential: Credential) throws -> Profile {
         let lease = try Lease(at: lock)
         defer { withExtendedLifetime(lease) {} }
         return try register(credential)
+    }
+
+    // This local marker is never transferred with a profile.
+    private func localKey(_ id: String) -> String { "local-browser-" + id }
+
+    public func saveBrowserLogin(_ credential: Credential) throws {
+        let lease = try Lease(at: lock)
+        defer { withExtendedLifetime(lease) {} }
+        let profile = try register(credential)
+        try secrets.save(Data(SHA256.hash(data: credential.data)), id: localKey(profile.id))
     }
 
     public func validateTarget(_ id: String) throws {
@@ -82,6 +104,86 @@ public actor AccountStore {
         return try savedCredential(id)
     }
 
+    // A login dedicated to quota reads stays in the local Keychain. It is
+    // never selected for switching, and never included in a .prism transfer.
+    private func limitKey(_ id: String) -> String { "limits-" + id }
+
+    private func checkLimitLogin(_ credential: Credential, id: String) throws {
+        guard credential.identity.id == id, !credential.sharesLogin(with: try savedCredential(id)) else {
+            throw PrismError.verification
+        }
+        if let bytes = try PrivateFile.read(auth), let active = try? Credential(bytes),
+           credential.sharesLogin(with: active) { throw PrismError.verification }
+    }
+
+    public func connectLimits(_ credential: Credential, id: String) throws {
+        let lease = try Lease(at: lock)
+        defer { withExtendedLifetime(lease) {} }
+        try checkLimitLogin(credential, id: id)
+        try secrets.save(credential.data, id: limitKey(id))
+    }
+
+    public func usage(_ id: String, runtime: CodexRuntime) async throws -> UsageLimits {
+        let first = try credentialForUsage(id)
+        do { return try await runtime.usage(for: first) }
+        catch PrismError.usageReauthentication {
+            // Codex can rotate the active access token while a request is in
+            // flight. A newer browser login may also be saved for this ID.
+            var tried = Set([first.accessToken])
+            let current = try credentialForUsage(id)
+            let saved = try? savedCredential(id)
+            for credential in [current, saved].compactMap({ $0 }) where tried.insert(credential.accessToken).inserted {
+                do { return try await runtime.usage(for: credential) }
+                catch PrismError.usageReauthentication { continue }
+            }
+        }
+        try Task.checkCancellation()
+        // The ID comes from a successfully parsed Credential, not a path.
+        let guardFile = root.appendingPathComponent("usage-\(first.identity.id).lock")
+        let usageLease = try Lease(at: guardFile)
+        defer { withExtendedLifetime(usageLease) {} }
+        let separate = try secrets.load(limitKey(id))
+        let key = separate == nil ? id : limitKey(id)
+        let original: Data
+        if let separate {
+            original = separate
+            try checkLimitLogin(Credential(original), id: id)
+        } else {
+            guard first.data == (try savedCredential(id)).data,
+                  try secrets.load(localKey(id)) == Data(SHA256.hash(data: first.data)) else {
+                throw PrismError.usageReauthentication
+            }
+            if let bytes = try PrivateFile.read(auth) {
+                guard let active = try? Credential(bytes), active.identity.id != id else {
+                    throw PrismError.usageReauthentication
+                }
+            }
+            original = first.data
+        }
+        let local = try Credential(original)
+        let staging = try runtime.temporaryHome()
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let path = staging.appendingPathComponent("auth.json")
+        try PrivateFile.write(original, to: path, replacing: nil)
+        let result: Result<UsageLimits, Error>
+        do { result = .success(try await runtime.localUsage(home: staging, expected: local.identity)) }
+        catch { result = .failure(error) }
+
+        // Codex can rotate a token before a later request fails or is cancelled.
+        guard let updated = try PrivateFile.read(path) else { throw PrismError.usageReauthentication }
+        let lease = try Lease(at: lock)
+        defer { withExtendedLifetime(lease) {} }
+        guard try secrets.load(key) == original else { throw PrismError.changed }
+        if updated != original {
+            let refreshed = try Credential(updated)
+            guard refreshed.identity.id == id else { throw PrismError.verification }
+            if separate != nil { try checkLimitLogin(refreshed, id: id) }
+            try secrets.save(updated, id: key)
+            if separate == nil { try secrets.save(Data(SHA256.hash(data: updated)), id: localKey(id)) }
+        }
+        return try result.get()
+    }
+
     public func remove(_ id: String) throws {
         let lease = try Lease(at: lock)
         defer { withExtendedLifetime(lease) {} }
@@ -91,7 +193,11 @@ public actor AccountStore {
         guard original.profiles.contains(where: { $0.id == id }) else { throw PrismError.profileMissing }
         let remaining = original.profiles.filter { $0.id != id }
         let updated = try saveRegistry(remaining, replacing: original.bytes)
-        do { try secrets.remove(id) }
+        do {
+            try secrets.remove(localKey(id))
+            try secrets.remove(limitKey(id))
+            try secrets.remove(id)
+        }
         catch {
             if let previous = original.bytes {
                 try PrivateFile.write(previous, to: registry, replacing: updated)
@@ -109,7 +215,7 @@ public actor AccountStore {
         if let previous = previous {
             let current = try Credential(previous)
             if current.identity.id == id { return current.identity }
-            _ = try register(current)
+            _ = try register(current, fromCurrent: true)
         }
 
         try Task.checkCancellation()
@@ -141,10 +247,14 @@ public actor AccountStore {
         return credential
     }
 
-    private func register(_ credential: Credential) throws -> Profile {
+    private func register(_ credential: Credential, fromCurrent: Bool = false) throws -> Profile {
         let original = try readRegistry()
         let profile = Profile(identity: credential.identity)
         let existed = original.profiles.contains(where: { $0.id == profile.id })
+        if fromCurrent, existed {
+            let saved = try savedCredential(profile.id)
+            if saved.newer(than: credential) { return Profile(identity: saved.identity) }
+        }
         try secrets.save(credential.data, id: profile.id)
         do {
             let profiles = original.profiles.filter { $0.id != profile.id } + [profile]
@@ -178,8 +288,9 @@ extension AccountStore {
         guard Set(ids).isSubset(of: saved) else { throw PrismError.changed }
         let current = try PrivateFile.read(auth).flatMap { try? Credential($0) }
         let sessions = try ids.map { id -> Credential in
-            if let current = current, current.identity.id == id { return current }
-            return try savedCredential(id)
+            let saved = try savedCredential(id)
+            if let current, current.identity.id == id, !saved.newer(than: current) { return current }
+            return saved
         }
         let encrypted = try Transfer.seal(sessions, password: password)
         let previous = try PrivateFile.read(url, limit: Transfer.maxBytes)

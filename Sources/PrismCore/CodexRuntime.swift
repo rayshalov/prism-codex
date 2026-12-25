@@ -72,11 +72,40 @@ public struct CodexRuntime: Sendable {
             if let plan = credential.identity.plan { params["chatgptPlanType"] = plan }
             let login = try await session.request("account/login/start", params)
             guard login["type"] as? String == "chatgptAuthTokens" else { throw PrismError.runtimeFailed }
-            return try await UsageLimits.decode(session.request("account/rateLimits/read", [:]))
+            return try await readLimits(session, expected: credential.identity)
         }
     }
 
-    private func temporaryHome() throws -> URL {
+    private func readLimits(_ session: Session, expected: AccountIdentity) async throws -> UsageLimits {
+        let result = try await session.request("account/rateLimits/read", [:])
+        if let workspace = result["accountId"] as? String, workspace != expected.workspace {
+            throw PrismError.verification
+        }
+        return try UsageLimits.decode(result)
+    }
+
+    // AccountStore only permits renewal for eligible local browser logins.
+    func localUsage(home: URL, expected: AccountIdentity) async throws -> UsageLimits {
+        try await connected(home: home, mode: .browser) { session in
+            // Workspace discovery can fail independently of the quota RPC.
+            // Request a renewal only after quota access is actually rejected.
+            do { return try await readLimits(session, expected: expected) }
+            catch PrismError.usageReauthentication {
+                let result = try await session.request("account/read", ["refreshToken": true])
+                guard let account = result["account"] as? [String: Any], account["type"] as? String == "chatgpt"
+                else { throw PrismError.usageReauthentication }
+                let email = account["email"] as? String
+                if let expectedEmail = expected.email, email?.caseInsensitiveCompare(expectedEmail) != .orderedSame {
+                    throw PrismError.verification
+                }
+                if let workspace = account["accountId"] as? String ?? account["chatgptAccountId"] as? String,
+                   workspace != expected.workspace { throw PrismError.verification }
+                return try await readLimits(session, expected: expected)
+            }
+        }
+    }
+
+    func temporaryHome() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-session-\(UUID().uuidString)", isDirectory: true)
         try PrivateFile.makeDirectory(directory)
@@ -124,10 +153,12 @@ final class Session {
     private var pending: [[String: Any]] = []
     private var nextID = 0
     private let history: Bool
+    private let isolated: Bool
 
     init(executable: URL, home: URL, mode: SessionMode) throws {
         try Task.checkCancellation()
         history = mode == .history
+        isolated = mode == .usage || mode == .browser
         var environment = ProcessInfo.processInfo.environment
         for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_TOKEN",
                     "OPENAI_BASE_URL", "OPENAI_CHATGPT_TOKEN"] {
@@ -163,7 +194,30 @@ final class Session {
         let id = nextID
         try send(["id": id, "method": method, "params": params])
         let envelope = try await receive(timeout: history ? 90 : 12) { $0["method"] == nil && ($0["id"] as? Int) == id }
-        guard let result = envelope["result"] as? [String: Any] else { throw PrismError.runtimeFailed }
+        guard let result = envelope["result"] as? [String: Any] else {
+            if isolated, method == "account/read" || method == "account/rateLimits/read" || method == "account/login/start",
+               let error = envelope["error"] as? [String: Any] {
+                // Codex can include a private response body after the status.
+                let message = String((error["message"] as? String ?? "").lowercased().prefix { $0 != ";" })
+                var status = error["code"] as? Int ?? 0
+                let pattern = #"(?:^|failed:\s*|status(?: code)?[: =]+|http(?:/\d(?:\.\d)?)?\s+)[45]\d\d\b"#
+                if let range = message.range(of: pattern, options: .regularExpression),
+                   let code = Int(message[range].suffix(3)) { status = code }
+                if status == 401 { throw PrismError.usageReauthentication }
+                if (400...599).contains(status) {
+                    let stage = method == "account/rateLimits/read" ? "Чтение лимитов" :
+                        (method == "account/read" ? "Проверка аккаунта" : "Подключение аккаунта")
+                    throw PrismError.usageResponse(stage, status)
+                }
+                if message.contains("unauthorized") || message.contains("token expired") ||
+                    message.contains("token has expired") || message.contains("refresh_token_reused") ||
+                    message.contains("refresh_token_revoked") || message.contains("refresh_token_expired") ||
+                    (message.contains("refresh token") && ["revoked", "expired", "already used"].contains(where: message.contains)) {
+                    throw PrismError.usageReauthentication
+                }
+            }
+            throw PrismError.runtimeFailed
+        }
         return result
     }
 

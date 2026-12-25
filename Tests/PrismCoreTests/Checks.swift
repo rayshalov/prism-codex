@@ -28,7 +28,7 @@ private func fixture(_ user: String, workspace: String = "test-team", revision: 
         "sub": user, "email": "\(user)@example.com", "name": user.capitalized,
         "https://api.openai.com/auth": ["chatgpt_user_id": user, "chatgpt_account_id": workspace, "chatgpt_plan_type": "plus"]
     ]
-    let jwt = try JSONSerialization.data(withJSONObject: claims).base64EncodedString()
+    let jwt = try JSONSerialization.data(withJSONObject: claims, options: [.sortedKeys]).base64EncodedString()
         .replacingOccurrences(of: "=", with: "").replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
     let value: [String: Any] = [
         "auth_mode": "chatgpt",
@@ -98,6 +98,35 @@ struct Checks {
             try check(alex.identity.id == rotatedAlex.identity.id, "refresh changed the identity")
             let otherWorkspace = try fixture("alex", workspace: "different")
             try check(alex.identity.id != otherWorkspace.identity.id, "different workspaces collapsed")
+        }
+
+        try await record("manual Codex sign-in survives restart and older active login cannot replace it") {
+            let folder = root.appendingPathComponent("manual")
+            let path = folder.appendingPathComponent("auth.json")
+            let secrets = MemorySecrets()
+            let vault = root.appendingPathComponent("manual-vault")
+            let local = AccountStore(home: folder, root: vault, secrets: secrets)
+            func dated(_ value: Credential, _ stamp: String) throws -> Credential {
+                var object = try JSONSerialization.jsonObject(with: value.data) as! [String: Any]
+                object["last_refresh"] = stamp
+                return try Credential(JSONSerialization.data(withJSONObject: object))
+            }
+            let old = try dated(alex, "2026-01-01T10:00:00Z")
+            let fresh = try dated(rotatedAlex, "2026-01-01T11:00:00.123456Z")
+            let id = alex.identity.id
+            try PrivateFile.write(fresh.data, to: path, replacing: nil)
+            _ = try await local.snapshot(rememberKnown: true)
+            try check(try secrets.load(id) == nil, "saved unknown account")
+            _ = try await local.save(old)
+            _ = try await local.snapshot(rememberKnown: true)
+            try check(try secrets.load(id) == fresh.data, "manual login lost")
+            try PrivateFile.write(old.data, to: path, replacing: fresh.data)
+            let restarted = AccountStore(home: folder, root: vault, secrets: secrets)
+            _ = try await restarted.snapshot(rememberKnown: true)
+            _ = try await restarted.save(dana)
+            _ = try await restarted.activate(dana.identity.id) { _ in }
+            _ = try await restarted.activate(id) { _ in }
+            try check(try PrivateFile.read(path) == fresh.data, "stale login restored")
         }
 
         try await record("import, switch, and preserve freshly refreshed previous credentials") {
@@ -345,6 +374,94 @@ struct Checks {
             try check(before == after, "expired quota attempt changed auth.json")
         }
 
+        try await record("quota HTTP failures preserve status without treating the body as a login error") {
+            for code in [403, 429, 503] {
+                do {
+                    _ = try await runtime.usage(for: fixture("dana", revision: "http" + String(code)))
+                    throw CheckFailure(label: "accepted failed response")
+                } catch let error as PrismError {
+                    try check(error == .usageResponse("Чтение лимитов", code) && error.retryUsage == (code == 503),
+                              "incorrect HTTP classification")
+                }
+            }
+        }
+
+        try await record("renew only inactive local browser login, preserve live Codex") {
+            let folder = root.appendingPathComponent("local-browser")
+            let path = folder.appendingPathComponent("auth.json")
+            let secrets = MemorySecrets()
+            let local = AccountStore(home: folder, root: root.appendingPathComponent("local-vault"), secrets: secrets)
+            let login = try fixture("dana", revision: "local")
+            let id = login.identity.id
+            try await local.saveBrowserLogin(login)
+            try PrivateFile.write(login.data, to: path, replacing: nil)
+            do {
+                _ = try await local.usage(id, runtime: runtime)
+                throw CheckFailure(label: "renewed active login")
+            } catch PrismError.usageReauthentication {}
+            try PrivateFile.write(alex.data, to: path, replacing: login.data)
+            _ = try await local.usage(id, runtime: runtime)
+            try check(try secrets.load(id) == fixture("dana", revision: "renewed").data, "inactive renewal lost")
+            try check(try PrivateFile.read(path) == alex.data, "touched active session")
+        }
+
+        try await record("quota login stays local, rotates independently and survives repeat reads") {
+            let folder = root.appendingPathComponent("limits")
+            let path = folder.appendingPathComponent("auth.json")
+            let secrets = MemorySecrets()
+            let isolated = AccountStore(home: folder, root: root.appendingPathComponent("quota-store"), secrets: secrets)
+            let expired = try fixture("dana", revision: "expired")
+            let local = try fixture("dana", revision: "local")
+            let renewed = try fixture("dana", revision: "renewed")
+            let id = expired.identity.id
+            try PrivateFile.write(alex.data, to: path, replacing: nil)
+            _ = try await isolated.save(expired)
+            do {
+                _ = try await isolated.usage(id, runtime: runtime)
+                throw CheckFailure(label: "renewed main credential")
+            } catch PrismError.usageReauthentication {}
+            for invalid in [expired, alex] {
+                do {
+                    try await isolated.connectLimits(invalid, id: id)
+                    throw CheckFailure(label: "accepted wrong or shared credential")
+                } catch PrismError.verification {}
+            }
+            try await isolated.connectLimits(local, id: id)
+            for _ in 0..<2 {
+                let usage = try await isolated.usage(id, runtime: runtime)
+                try check(usage.fiveHours?.remainingPercent == 67.5, "quota read failed")
+            }
+            try check(try secrets.load("limits-" + id) == renewed.data, "lost renewed local credential")
+            try check(try PrivateFile.read(path) == alex.data && secrets.load(id) == expired.data, "login was modified")
+            let file = root.appendingPathComponent("quota.prism")
+            try await isolated.exportProfiles(ids: [id], to: file, password: phrase)
+            let imported = AccountStore(home: root.appendingPathComponent("foreign"),
+                                        root: root.appendingPathComponent("foreign-store"), secrets: MemorySecrets())
+            _ = try await imported.importProfiles(from: file, password: phrase)
+            let copy = try await imported.credentialForUsage(id)
+            let originalObject = try JSONSerialization.jsonObject(with: expired.data) as? NSDictionary
+            let copiedObject = try JSONSerialization.jsonObject(with: copy.data) as? NSDictionary
+            try check(originalObject != nil && copiedObject == originalObject, "local quota credential leaked into export")
+            try await isolated.remove(id)
+            try check(try secrets.load("limits-" + id) == nil, "orphan quota login")
+            try PrivateFile.write(expired.data, to: path, replacing: alex.data)
+            _ = try await isolated.save(dana)
+            let recovered = try await isolated.usage(id, runtime: runtime)
+            try check(recovered.fiveHours?.remainingPercent == 67.5, "new browser login was ignored")
+            try check(try PrivateFile.read(path) == expired.data, "recovery replaced active login")
+        }
+
+        try await record("stale quota display never crosses its reset") {
+            let now = Date()
+            let sample = UsageLimits(fiveHours: UsageWindow(remainingPercent: 12, resetsAt: now),
+                                     week: UsageWindow(remainingPercent: 65, resetsAt: now.addingTimeInterval(60)))
+            let bytes = try JSONEncoder().encode(["account": sample])
+            let restored = try JSONDecoder().decode([String: UsageLimits].self, from: bytes)
+            try check(restored["other"] == nil && restored["account"]?.validWindows(at: now)?.fiveHours == nil &&
+                      restored["account"]?.validWindows(at: now)?.week?.remainingPercent == 65 &&
+                      restored["account"]?.validWindows(at: now.addingTimeInterval(60)) == nil, "stale reset shown")
+        }
+
         if CommandLine.arguments.contains("--live-runtime") {
             try await record("installed Codex responds over stdio in a new isolated home") {
                 let isolated = root.appendingPathComponent("live-runtime")
@@ -396,6 +513,25 @@ struct Checks {
                 let mode = FileManager.default.fileExists(atPath: home.appendingPathComponent("use-keyring").path) ? "keyring" : "file"
                 try send(["id": id, "result": ["config": ["cli_auth_credentials_store": mode]]])
             case "account/read":
+                let auth = home.appendingPathComponent("auth.json")
+                let params = request["params"] as? [String: Any]
+                if let data = try PrivateFile.read(auth), data == (try fixture("dana", revision: "local").data) {
+                    if params?["refreshToken"] as? Bool != true {
+                        try send(["id": id, "error": ["message": "401 Unauthorized"]])
+                        continue
+                    }
+                    guard CommandLine.arguments.contains("cli_auth_credentials_store=\"file\"") else {
+                        throw CheckFailure(label: "unsafe local renewal")
+                    }
+                    try PrivateFile.write(fixture("dana", revision: "renewed").data, to: auth, replacing: data)
+                }
+                if let data = try PrivateFile.read(auth), data == (try fixture("dana", revision: "renewed").data) {
+                    if params?["refreshToken"] as? Bool != true {
+                        try send(["id": id, "error": ["message": "workspace routing discovery failed"]])
+                        continue
+                    }
+                    accessToken = "fixture-renewed"
+                }
                 try send(["id": id, "result": ["account": ["type": "chatgpt", "email": "DANA@example.com"]]])
             case "account/login/start":
                 let params = request["params"] as? [String: Any]
@@ -413,8 +549,20 @@ struct Checks {
                     try send(["method": "account/login/completed", "params": ["success": true]])
                 }
             case "account/rateLimits/read":
+                if accessToken == nil, let data = try PrivateFile.read(home.appendingPathComponent("auth.json")) {
+                    if data == (try fixture("dana", revision: "local").data) {
+                        try send(["id": id, "error": ["message": "GET /usage failed: 401 Unauthorized"]])
+                        continue
+                    }
+                    if data == (try fixture("dana", revision: "renewed").data) { accessToken = "fixture-renewed" }
+                }
                 guard let token = accessToken else { throw CheckFailure(label: "missing access token") }
-                if token == "fixture-expired" {
+                if token.hasPrefix("fixture-http") {
+                    let message = "GET /usage failed: " + token.suffix(3) + " Failure; body=401 unauthorized private"
+                    try send(["id": id, "error": ["message": message]])
+                    continue
+                }
+                if token == "fixture-expired" || token == "fixture-local" {
                     try send(["id": id, "method": "account/chatgptAuthTokens/refresh", "params": ["reason": "unauthorized"]])
                 } else if token == "fixture-free" {
                     try send(["id": id, "result": ["rateLimits": ["planType": "free"]]])

@@ -1,7 +1,7 @@
 import CoreFoundation
 import Foundation
 
-public struct UsageWindow: Equatable, Sendable {
+public struct UsageWindow: Equatable, Sendable, Codable {
     public let remainingPercent: Double
     public let resetsAt: Date?
 
@@ -11,7 +11,7 @@ public struct UsageWindow: Equatable, Sendable {
     }
 }
 
-public struct UsageLimits: Equatable, Sendable {
+public struct UsageLimits: Equatable, Sendable, Codable {
     public let fiveHours: UsageWindow?
     public let week: UsageWindow?
     public let plan: String?
@@ -20,6 +20,18 @@ public struct UsageLimits: Equatable, Sendable {
         self.plan = plan
         self.fiveHours = fiveHours
         self.week = week
+    }
+
+    public func validWindows(at date: Date) -> UsageLimits? {
+        func usable(_ window: UsageWindow?, duration: TimeInterval) -> UsageWindow? {
+            guard let window = window, let reset = window.resetsAt, (0...100).contains(window.remainingPercent),
+                  reset > date, reset.timeIntervalSince(date) <= duration + 300 else { return nil }
+            return window
+        }
+        let hours = usable(fiveHours, duration: 5 * 3600)
+        let weekly = usable(week, duration: 7 * 86400)
+        guard hours != nil || weekly != nil else { return nil }
+        return UsageLimits(fiveHours: hours, week: weekly, plan: plan)
     }
 
     static func decode(_ result: [String: Any]) throws -> UsageLimits {
