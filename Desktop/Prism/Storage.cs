@@ -156,6 +156,7 @@ internal sealed class Store(string home, string root, IProtection protection)
     private const int MaxVault = 16 * 1024 * 1024;
     private readonly string auth = Path.Combine(home, "auth.json");
     private readonly string vault = Path.Combine(root, "profiles.bin");
+    private readonly object usageVaultGate = new();
 
     private FileStream Lock()
     {
@@ -184,10 +185,11 @@ internal sealed class Store(string home, string root, IProtection protection)
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
-    private void Register(Session session)
+    private void Register(Session session, bool fromCurrent = false)
     {
         var original = Files.Read(vault, MaxVault);
         var list = Load(original);
+        if (fromCurrent && list.Any(saved => saved.IsNewerThan(session))) return;
         list.RemoveAll(s => s.Profile.Id == session.Profile.Id);
         list.Insert(0, session);
         Save(original, list);
@@ -200,6 +202,11 @@ internal sealed class Store(string home, string root, IProtection protection)
         using var guard = File.Open(Path.Combine(root, "usage-" + id + ".lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         void ValidateOrSave(Session? updated)
+        {
+            // Separate profiles use parallel RPCs but share one vault file.
+            lock (usageVaultGate) ValidateOrSaveLocked(updated);
+        }
+        void ValidateOrSaveLocked(Session? updated)
         {
             using var lease = Lock();
             var data = Files.Read(vault, MaxVault);
@@ -242,13 +249,32 @@ internal sealed class Store(string home, string root, IProtection protection)
         }
     }
 
-    internal (Session? Active, List<Session> Profiles, bool Unsupported) Snapshot()
+    internal (Session? Active, List<Session> Profiles, bool Unsupported) Snapshot() => ReadSnapshot(false);
+
+    internal (Session? Active, List<Session> Profiles, bool Unsupported) RefreshSnapshot() => ReadSnapshot(true);
+
+    private (Session? Active, List<Session> Profiles, bool Unsupported) ReadSnapshot(bool rememberKnown)
     {
         using var lease = Lock();
-        var list = Load(Files.Read(vault, MaxVault));
+        var original = Files.Read(vault, MaxVault);
+        var list = Load(original);
         var current = Files.Read(auth);
-        try { return (current == null ? null : Session.Parse(current), list, false); }
+        if (current == null) return (null, list, false);
+        Session active;
+        try { active = Session.Parse(current); }
         catch (PrismException) { return (null, list, true); }
+        // A browser login in Desktop can replace auth.json without Prism.Switch ever running.
+        // Only update accounts the user already chose to save.
+        var index = list.FindIndex(item => item.Profile.Id == active.Profile.Id);
+        if (rememberKnown && index >= 0 && !list[index].Data.SequenceEqual(current) &&
+            !list[index].IsNewerThan(active))
+        {
+            if (Files.Read(auth) is not byte[] check || !check.SequenceEqual(current))
+                throw new PrismException("Вход в Codex изменился во время чтения. Обновите список.", temporary: true);
+            list[index] = active;
+            Save(original, list);
+        }
+        return (active, list, false);
     }
 
     internal void ExportProfiles(string[] ids, string path, string password)
@@ -260,7 +286,8 @@ internal sealed class Store(string home, string root, IProtection protection)
         if (ids.Distinct().Count() != ids.Length || ids.Any(id => !saved.ContainsKey(id)))
             throw new PrismException("Список аккаунтов изменился. Обновите окно.");
         var current = CurrentSession();
-        var sessions = ids.Select(id => current?.Profile.Id == id ? current : saved[id]).ToArray();
+        var sessions = ids.Select(id => current?.Profile.Id == id && !saved[id].IsNewerThan(current)
+            ? current : saved[id]).ToArray();
         var encrypted = Transfer.Seal(sessions, password);
         Files.Replace(path, Files.Read(path, Transfer.MaxBytes), encrypted, Transfer.MaxBytes);
     }
@@ -289,7 +316,8 @@ internal sealed class Store(string home, string root, IProtection protection)
     internal void Import(Session? session = null)
     {
         using var lease = Lock();
-        Register(session ?? Session.Parse(Files.Read(auth) ?? throw new PrismException("Вход в Codex не найден.")));
+        Register(session ?? Session.Parse(Files.Read(auth) ?? throw new PrismException("Вход в Codex не найден.")),
+            fromCurrent: session == null);
     }
 
     internal void Remove(string id)
@@ -313,7 +341,7 @@ internal sealed class Store(string home, string root, IProtection protection)
         {
             var current = Session.Parse(previous);
             if (current.Profile.Id == id) return;
-            Register(current);
+            Register(current, fromCurrent: true);
         }
         ensureIdle?.Invoke();
         Files.Replace(auth, previous, target.Data);

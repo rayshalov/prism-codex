@@ -8,19 +8,20 @@ internal sealed class TemporaryWorkspace(bool deferCleanup = false) : IDisposabl
 
     public void Dispose()
     {
-        if (TryDelete()) return;
-        // A plugin download can outlive app-server on Windows. The temporary
-        // directory for a read-only query must not determine its result.
-        if (deferCleanup)
+        // A plugin download may still hold files after app-server exits. Remove
+        // credentials synchronously before deferring cleanup of unrelated files.
+        for (int attempt = 0; attempt <= 5; attempt++)
         {
-            Cleanup = RetryAsync();
-            return;
-        }
-        for (int attempt = 0; attempt < 5; attempt++)
-        {
+            if (TryDelete(out var credentialsRemoved)) return;
+            if (deferCleanup && credentialsRemoved)
+            {
+                Cleanup = RetryAsync();
+                return;
+            }
+            if (attempt == 5) break;
             Thread.Sleep(60 << attempt);
-            if (TryDelete()) return;
         }
+        if (deferCleanup) Cleanup = RetryAsync();
         throw new PrismException("Не удалось очистить временную папку Prism. Закройте программы, использующие её, и повторите попытку.");
     }
 
@@ -31,20 +32,25 @@ internal sealed class TemporaryWorkspace(bool deferCleanup = false) : IDisposabl
         foreach (var delay in new[] { 100, 250, 500, 1000, 2000, 4000, 8000, 15000 })
         {
             await Task.Delay(delay).ConfigureAwait(false);
-            if (TryDelete()) return;
+            if (TryDelete(out _)) return;
         }
         System.Diagnostics.Trace.TraceWarning("Prism temporary workspace still busy after cleanup retries.");
     }
 
-    private bool TryDelete()
+    private bool TryDelete(out bool credentialsRemoved)
     {
+        credentialsRemoved = false;
         try
         {
+            if ((File.GetAttributes(root.FullName) & FileAttributes.ReparsePoint) != 0) return false;
+            File.Delete(System.IO.Path.Combine(root.FullName, "auth.json"));
+            credentialsRemoved = true;
             if (OperatingSystem.IsWindows()) ClearReadOnly(root);
             root.Delete(recursive: true);
             return true;
         }
-        catch (DirectoryNotFoundException) { return !Directory.Exists(root.FullName); }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException)
+        { return !Directory.Exists(root.FullName); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 

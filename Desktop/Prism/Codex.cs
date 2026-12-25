@@ -35,7 +35,7 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
 
     private async Task<T> Run<T>(string? mode, Func<Rpc, Task<T>> action, CancellationToken token, bool requireFile = true)
     {
-        using var workspace = mode == null ? null : new TemporaryWorkspace(deferCleanup: mode == "ephemeral");
+        using var workspace = mode == null ? null : new TemporaryWorkspace(deferCleanup: true);
         var directory = workspace?.Path ?? home;
         using var rpc = Start(directory, mode, token);
         await rpc.Initialize(mode == "ephemeral");
@@ -104,6 +104,9 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
     internal async Task<Usage> SavedLimits(Store store, Session session, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        try { return await Limits(session, token); }
+        catch (RenewalRequired) { } // Only attempt renewal after an explicit authorization failure.
+        token.ThrowIfCancellationRequested();
         return await store.WithSavedProfile(session, async directory =>
         {
             using var rpc = Start(directory, "file", token);
@@ -116,17 +119,29 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
         });
     }
 
-    private static async Task<Usage> ReadProfileLimits(Rpc rpc, Profile expected, bool renew)
+    private async Task<Usage> ReadProfileLimits(Rpc rpc, Profile expected, bool renew)
     {
-        void CheckCurrent()
+        Session CheckCurrent()
         {
-            if (Files.Read(Path.Combine(rpc.Directory, "auth.json")) is not byte[] data ||
-                Session.Parse(data).Profile.Id != expected.Id)
+            if (Files.Read(Path.Combine(rpc.Directory, "auth.json")) is not byte[] data)
                 throw new PrismException("Аккаунт Codex изменился. Обновите список.");
+            var current = Session.Parse(data);
+            if (current.Profile.Id != expected.Id || (expected.Email != null &&
+                !string.Equals(expected.Email, current.Profile.Email, StringComparison.OrdinalIgnoreCase)))
+                throw new PrismException("Аккаунт Codex изменился. Обновите список.");
+            return current;
         }
 
         CheckCurrent();
-        var account = (await rpc.Request("account/read", new { refreshToken = renew }))["account"];
+        JsonNode? account;
+        try { account = (await rpc.Request("account/read", new { refreshToken = renew }))["account"]; }
+        catch (ServiceUnavailable) when (!renew)
+        {
+            // Metadata can fail independently. Bind the read-only request to this exact session.
+            var usage = await Limits(CheckCurrent(), rpc.Cancellation);
+            CheckCurrent();
+            return usage;
+        }
         var workspace = account?["accountId"].Text() ?? account?["chatgptAccountId"].Text();
         if (account?["type"].Text() != "chatgpt" ||
             (expected.Email != null && !string.Equals(expected.Email, account["email"].Text(), StringComparison.OrdinalIgnoreCase)) ||
@@ -157,10 +172,13 @@ internal sealed partial class Codex(string home, Func<IEnumerable<CodexBinary>>?
     }, token);
 }
 
+internal sealed class ServiceUnavailable() : PrismException("Сервис Codex временно недоступен.", temporary: true);
+
 internal sealed class Rpc : IDisposable
 {
     private readonly Process process;
     private readonly CancellationToken token;
+    internal CancellationToken Cancellation => token;
     internal bool History { get; set; }
     private int sequence;
     private JsonNode? loginComplete;
@@ -241,11 +259,18 @@ internal sealed class Rpc : IDisposable
                 {
                     if (node["result"] is JsonNode result) return result;
                     var message = node["error"]?["message"].Text() ?? "";
-                    if (message.Contains("refresh token", StringComparison.OrdinalIgnoreCase) &&
-                        (message.Contains("revoked", StringComparison.OrdinalIgnoreCase) ||
-                         message.Contains("sign in again", StringComparison.OrdinalIgnoreCase)))
-                        throw new PrismException("Codex не может продлить сессию. Войдите в этот аккаунт заново через «Добавить».");
-                    if (message.Contains("401") || message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+                    var details = node["error"]?["data"] as JsonObject;
+                    var status = details?["status"].Number() ?? node["error"]?["code"].Number();
+                    var http = System.Text.RegularExpressions.Regex.Match(message, @"(?i)\b(?:HTTP(?:/\d\.\d)?|status(?: code)?)[: ]+(\d{3})\b|^(\d{3})\b");
+                    if (http.Success) status = int.Parse(http.Value[^3..]);
+                    if (status is 429)
+                        throw new PrismException("Слишком частые запросы (429). Повторите позже.");
+                    if (status is 403)
+                        throw new PrismException("Codex ограничил доступ (403).");
+                    if (status is 500 or 502 or 503 or 504)
+                        throw new ServiceUnavailable();
+                    if (LoginRequired.FromMessage(message) is { } problem) throw problem;
+                    if (status is 401 || (status is null or < 0 && message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)))
                         throw new RenewalRequired();
                     throw new PrismException("Codex отклонил запрос. Проверьте версию Codex и вход.");
                 }

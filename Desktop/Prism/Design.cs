@@ -115,7 +115,10 @@ internal sealed partial class Dashboard
         if (quota?.CachedAt != null) amount = "≈ " + amount;
         var size = large ? 13 : 11;
         var stack = Stack(large ? 7 : 5);
-        stack.Children.Add(Row("*,Auto", Text(name, size, true, Muted), Text(amount, size, true, color)));
+        var amountLabel = Text(amount, size, true, color);
+        var issue = limitIssues.GetValueOrDefault(id);
+        if (issue != null) Avalonia.Automation.AutomationProperties.SetHelpText(amountLabel, issue);
+        stack.Children.Add(Row("*,Auto", Text(name, size, true, Muted), amountLabel));
         var bar = new Grid { Height = large ? 6 : 4, Background = Tint };
         var fraction = (quota?.Remaining ?? 0) / 100;
         bar.ColumnDefinitions.Add(new ColumnDefinition(fraction, GridUnitType.Star));
@@ -135,7 +138,10 @@ internal sealed partial class Dashboard
         meterValues[key] = fraction;
         stack.Children.Add(bar);
         if (quota?.CachedAt is DateTimeOffset time)
-            ToolTip.SetTip(stack, $"Последнее обновление {time.ToLocalTime():dd.MM HH:mm}");
+        {
+            var last = $"Последнее обновление {time.ToLocalTime():dd.MM HH:mm}";
+            ToolTip.SetTip(stack, issue == null ? last : $"{issue}\n{last}");
+        }
         var reset = quota?.Reset?.ToLocalTime().ToString("dd MMM, HH:mm", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"));
         stack.Children.Add(Text(quota == null ? "Нет данных" : (large ? "Сброс " : "↻  ") + (reset ?? "—"), large ? 12 : 11, false, Muted));
         return stack;

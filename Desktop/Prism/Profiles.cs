@@ -7,6 +7,19 @@ namespace Prism;
 
 internal sealed class RenewalRequired() : PrismException("Codex запросил обновление доступа к лимитам.");
 
+internal sealed class LoginRequired(string reason) : PrismException(reason + " Войдите заново через Prism.")
+{
+    internal static LoginRequired? FromMessage(string message)
+    {
+        bool Has(string text) => message.Contains(text, StringComparison.OrdinalIgnoreCase);
+        if (!Has("refresh token") && !Has("refresh_token_")) return null;
+        if (Has("revoked") || Has("refresh_token_invalidated")) return new("Codex отозвал сессию.");
+        if (Has("already used") || Has("refresh_token_reused")) return new("Этот ключ обновления уже использован.");
+        if (Has("expired")) return new("Срок действия сессии истёк.");
+        return Has("sign in again") ? new("Codex не может продлить сессию.") : null;
+    }
+}
+
 internal class PrismException(string message, bool temporary = false) : Exception(message)
 {
     internal bool Temporary { get; } = temporary;
@@ -27,6 +40,12 @@ internal sealed class Session
     internal required Profile Profile { get; init; }
     internal required byte[] Data { get; init; }
     internal required string Access { get; init; }
+    internal DateTimeOffset? RefreshedAt { get; private init; }
+
+    // The browser login in Prism and the running Codex can renew independently.
+    // Compare times only within the same account. File modification times change on switch.
+    internal bool IsNewerThan(Session other) =>
+        Profile.Id == other.Profile.Id && RefreshedAt is { } time && time > other.RefreshedAt;
 
     internal static Session Parse(byte[] bytes)
     {
@@ -50,10 +69,16 @@ internal sealed class Session
                 throw new PrismException(unsupported);
             var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(workspace + "\0" + principal)));
             var name = claims["name"].Text() ?? email?.Split('@')[0] ?? "Аккаунт Codex";
+            DateTimeOffset? refreshed = null;
+            if (auth["last_refresh"] is JsonValue timestamp && timestamp.TryGetValue<DateTimeOffset>(out var date))
+                refreshed = date;
+            else if (claims["iat"].Number() is double issued && issued is > 0 and <= 253402300799)
+                refreshed = DateTimeOffset.FromUnixTimeSeconds((long)issued);
             return new Session
             {
                 Profile = new(hash, workspace, name, email, account?["chatgpt_plan_type"].Text()),
                 Access = access,
+                RefreshedAt = refreshed,
                 Data = bytes
             };
         }

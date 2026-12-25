@@ -65,7 +65,7 @@ static async Task Reject(Func<Task> action, string name)
     throw new Exception(name);
 }
 
-static Session Fixture(string name, string revision = "old")
+static Session Fixture(string name, string revision = "old", string? refreshed = null)
 {
     var claims = new Dictionary<string, object>
     {
@@ -78,6 +78,7 @@ static Session Fixture(string name, string revision = "old")
     return Session.Parse(JsonSerializer.SerializeToUtf8Bytes(new
     {
         auth_mode = "chatgpt",
+        last_refresh = refreshed,
         tokens = new
         {
             id_token = $"test.{payload}.test",
@@ -149,6 +150,35 @@ var root = Directory.CreateTempSubdirectory("prism-check-").FullName;
 try
 {
     var cacheDir = Path.Combine(root, "display-cache");
+    var prefDir = Path.Combine(root, "browser-test");
+    var prefs = new BrowserPreferences(prefDir);
+    var browserOne = new LoginBrowser("test1", "Test One", Path.Combine(root, "Test Browser.exe"));
+    var browserTwo = new LoginBrowser("test2", "Test Two", Path.Combine(root, "Other Browser.exe"));
+    LoginBrowser[] available = [LoginBrowser.SystemDefault, browserOne, browserTwo];
+    Check(prefs.Choice(null, available) == null && prefs.Choice("first", available) == null,
+        "ask when adding or signing into an unconfigured profile");
+    Check(prefs.Save("first", browserOne) && prefs.Save("second", browserTwo), "save separate browser choices");
+    prefs = new BrowserPreferences(prefDir);
+    Check(prefs.Choice("first", available) == browserOne && prefs.Choice("second", available) == browserTwo &&
+        prefs.Choice(null, available) == null, "remember browser per account across restart");
+    Check(prefs.Choice("first", [LoginBrowser.SystemDefault, browserTwo]) == null,
+        "ask if saved browser is missing");
+    Check(prefs.Save("first", LoginBrowser.SystemDefault) && prefs.Choice("first", available) == LoginBrowser.SystemDefault &&
+        prefs.Save("first", null) && prefs.Choice("first", available) == null && prefs.Choice("second", available) == browserTwo,
+        "change browser and ask again without resetting another account");
+    var testUri = new Uri("https://auth.openai.com/example?key=a%20b&return=%26");
+    var launch = browserOne.StartInfo(testUri);
+    Check(!launch.UseShellExecute && launch.FileName == browserOne.Executable &&
+        launch.ArgumentList.SequenceEqual(new[] { testUri.AbsoluteUri }), "single browser URL argument without shell");
+    Check(LoginBrowser.SystemDefault.StartInfo(testUri) is { UseShellExecute: true } sys &&
+        sys.FileName == testUri.AbsoluteUri, "system default browser uses Windows URL handler");
+    var prefPath = Path.Combine(prefDir, "login-browsers.json");
+    Check(!File.ReadAllText(prefPath).Contains("exe"), "no browser commands in preferences");
+    File.WriteAllText(prefPath, """{"first":"other.exe"}""");
+    Check(prefs.Choice("first", available) == null, "unknown browser setting cannot select an executable");
+    File.WriteAllText(prefPath, "{");
+    Check(prefs.Choice("first", available) == null, "damaged browser preferences show picker");
+    Check(LoginBrowser.Installed().First() == LoginBrowser.SystemDefault, "browser discovery includes system default");
     var cache = new LimitCache(cacheDir);
     var stamp = DateTimeOffset.UtcNow;
     var sample = new Usage(new(45, stamp.AddHours(2)), new(70, stamp.AddDays(4)), "plus");
@@ -184,6 +214,52 @@ try
     var first = Fixture("alpha");
     var fresh = Fixture("alpha", "fresh");
     var second = Fixture("beta");
+    Check(LoginRequired.FromMessage("your refresh token was revoked")?.Message.Contains("отозвал") == true &&
+        LoginRequired.FromMessage("your refresh token was already used")?.Message.Contains("использован") == true &&
+        LoginRequired.FromMessage("refresh_token_expired")?.Message.Contains("истёк") == true,
+        "distinguish revoked, reused and expired logins");
+    Check(LoginRequired.FromMessage("HTTP 503 refresh token request failed") == null &&
+        LoginRequired.FromMessage("401 unauthorized") == null, "temporary failure does not force browser login");
+    var returnHome = Path.Combine(root, "return-home");
+    var returnVault = Path.Combine(root, "return-store");
+    var returnProtection = new TestProtection();
+    var returning = new Store(returnHome, returnVault, returnProtection);
+    returning.Import(second);
+    var returnPath = Path.Combine(returnHome, "auth.json");
+    var earlier = Fixture("alpha", "earlier", "2026-12-25T10:00:00Z");
+    var browser = Fixture("alpha", "browser", "2026-12-25T10:03:00Z");
+    File.WriteAllBytes(returnPath, earlier.Data);
+    returning.Import(browser);
+    returning = new Store(returnHome, returnVault, returnProtection);
+    Check(returning.RefreshSnapshot().Profiles.Single(s => s.Profile.Id == first.Profile.Id).Access == browser.Access,
+        "detecting older active session preserves fresh browser login");
+    await returning.Switch(second.Profile.Id, _ => Task.CompletedTask);
+    await returning.Switch(first.Profile.Id, _ => Task.CompletedTask);
+    Check(File.ReadAllBytes(returnPath).SequenceEqual(browser.Data),
+        "return after browser login while active restores newer saved login");
+    var rotated = Fixture("alpha", "rotated", "2026-12-25T10:04:00Z");
+    File.WriteAllBytes(returnPath, rotated.Data);
+    await returning.Switch(second.Profile.Id, _ => Task.CompletedTask);
+    await returning.Switch(first.Profile.Id, _ => Task.CompletedTask);
+    Check(File.ReadAllBytes(returnPath).SequenceEqual(rotated.Data),
+        "return preserves newer Codex renewal");
+    var manual = Fixture("alpha", "manual", "2026-12-25T10:06:00Z");
+    File.WriteAllBytes(returnPath, manual.Data);
+    returning.RefreshSnapshot();
+    var unchanged = File.ReadAllBytes(Path.Combine(returnVault, "profiles.bin"));
+    returning.RefreshSnapshot();
+    Check(File.ReadAllBytes(Path.Combine(returnVault, "profiles.bin")).SequenceEqual(unchanged),
+        "unchanged active login does not rewrite vault");
+    File.Delete(returnPath);
+    Check(returning.RefreshSnapshot().Active == null, "manual logout leaves no active account");
+    File.WriteAllBytes(returnPath, Fixture("unknown").Data);
+    Check(returning.RefreshSnapshot().Profiles.Count == 2, "do not auto-save unknown accounts");
+    File.WriteAllBytes(returnPath, second.Data);
+    returning = new Store(returnHome, returnVault, returnProtection);
+    returning.RefreshSnapshot();
+    await returning.Switch(first.Profile.Id, _ => Task.CompletedTask);
+    Check(File.ReadAllBytes(returnPath).SequenceEqual(manual.Data),
+        "manual Desktop login survives external account change and Prism restart");
     var isolatedHome = Path.Combine(root, "background-home");
     var isolatedStore = new Store(isolatedHome, Path.Combine(root, "background-store"), new TestProtection());
     var isolatedClient = new Codex(isolatedHome, () => [new(Environment.ProcessPath!, true)]);
@@ -197,6 +273,19 @@ try
     Check(File.ReadAllBytes(activePath).SequenceEqual(first.Data), "background renewal preserves active login");
     await Reject(() => isolatedStore.WithSavedProfile(outdated, _ => Task.FromResult(renewed)),
         "stale snapshot cannot overwrite newer login");
+    var pending = new[] { Fixture("one"), Fixture("two"), Fixture("three") };
+    foreach (var profile in pending) isolatedStore.Import(profile);
+    var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var writes = pending.Select(profile => isolatedStore.WithSavedProfile(profile, async folder =>
+    {
+        File.WriteAllBytes(Path.Combine(folder, "auth.json"), Fixture(profile.Profile.Name, "updated").Data);
+        await gate.Task;
+        return renewed;
+    })).ToArray();
+    gate.SetResult();
+    await Task.WhenAll(writes);
+    Check(isolatedStore.Snapshot().Profiles.Count(p => p.Access == "fake-updated") == pending.Length &&
+        File.ReadAllBytes(activePath).SequenceEqual(first.Data), "concurrent inactive renewals preserve each update and active login");
     var client = new Codex(home, () => [new(Environment.ProcessPath!, true), new(Environment.ProcessPath!, false)]);
     var catalog = await client.HistoryChoices(default);
     Check(catalog is [{ Title: "Other local chat" }], "picker includes chats outside the current account");
@@ -317,6 +406,10 @@ try
     Check(currentLimits.Hours?.Remaining == 64 && File.ReadAllBytes(auth).SequenceEqual(second.Data),
         "current limits use Codex login without switching");
     await Reject(() => client.ActiveLimits(first.Profile, default), "reject current limits for a different profile");
+    File.WriteAllBytes(auth, Fixture("beta", "metadata-down").Data);
+    Check((await client.ActiveLimits(second.Profile, default)).Hours?.Remaining == 64,
+        "metadata outage permits isolated limits read");
+    File.WriteAllBytes(auth, second.Data);
     await Reject(() => client.ActiveLimits(second.Profile with { Email = "other@example.com" }, default),
         "reject current limits when Codex reports a different email");
     var snapshot = store.Snapshot();
@@ -332,11 +425,48 @@ try
     var login = await client.Login(default, url => Check(url.Host == "auth.openai.com", "browser URL validated"));
     Check(login.Profile.Id == first.Profile.Id && File.ReadAllBytes(auth).SequenceEqual(second.Data),
         "isolated browser login");
+    if (OperatingSystem.IsWindows())
+    {
+        string? busyFolder = null;
+        FileStream? plugin = null;
+        try
+        {
+            var result = await client.Login(default, url =>
+            {
+                var name = url.Fragment.TrimStart('#');
+                if (!name.StartsWith("Prism-") || Path.GetFileName(name) != name) throw new Exception("fixture path");
+                busyFolder = Path.Combine(Path.GetTempPath(), name);
+                var folder = Directory.CreateDirectory(Path.Combine(busyFolder, ".tmp", "plugins-clone-test"));
+                plugin = File.Create(Path.Combine(folder.FullName, "FETCH_HEAD"));
+            });
+            Check(result.Profile.Id == first.Profile.Id && !File.Exists(Path.Combine(busyFolder!, "auth.json")) &&
+                File.ReadAllBytes(auth).SequenceEqual(second.Data), "browser login survives locked plugin and clears temporary credentials");
+            returning.Import(result);
+            Check(returning.Snapshot().Profiles.Any(s => s.Data.SequenceEqual(result.Data)),
+                "browser login is persisted before plugin unlock");
+        }
+        finally { plugin?.Dispose(); }
+        for (int i = 0; i < 50 && Directory.Exists(busyFolder); i++) await Task.Delay(100);
+        Check(!Directory.Exists(busyFolder), "browser login workspace removed after unlock");
+    }
     var limits = await client.Limits(second, default);
     Check(limits.Hours?.Remaining == 64 && limits.Week?.Remaining == 0 &&
           limits.Hours.Reset == DateTimeOffset.FromUnixTimeSeconds(1800000000) && limits.Plan == "free",
           "limits and confirmed free status");
     await Reject(() => client.Limits(Fixture("alpha", "expired"), default), "read-only usage refuses token renewal");
+    foreach (var status in new[] { "403", "429" })
+    {
+        try
+        {
+            await client.SavedLimits(store, Fixture("alpha", status), default);
+            throw new Exception("Expected limit request rejection");
+        }
+        catch (PrismException ex)
+        {
+            Check(ex is not RenewalRequired && ex.Message.Contains(status) && !ex.Temporary,
+                $"HTTP {status} skips session renewal and immediate retry");
+        }
+    }
     var missing = Usage.Parse(JsonNode.Parse("""{"rateLimits":{"planType":"unknown","primary":{"windowDurationMins":300,"usedPercent":2}}}""")!);
     Check(missing.Week == null && missing.Plan == null && missing.Hours is { Reset: null }, "missing values remain unknown");
     store.Remove(first.Profile.Id);
@@ -397,6 +527,12 @@ static void Server()
             case "thread/name/set": Send(new { id, result = new { } }); break;
             case "config/read": Send(new { id, result = new { config = new { cli_auth_credentials_store = "file" } } }); break;
             case "account/read":
+                if (File.Exists(Path.Combine(folder, "auth.json")) &&
+                    Session.Parse(File.ReadAllBytes(Path.Combine(folder, "auth.json"))).Access == "fake-metadata-down")
+                {
+                    Send(new { id, error = new { message = "HTTP 503" } });
+                    break;
+                }
                 if (p?["refreshToken"]?.GetValue<bool>() == false &&
                     File.Exists(Path.Combine(folder, "auth.json")) &&
                     Session.Parse(File.ReadAllBytes(Path.Combine(folder, "auth.json"))).Access == "fake-expired")
@@ -418,13 +554,19 @@ static void Server()
                     if (!mode.Contains("cli_auth_credentials_store=\"file\"") || File.Exists(Path.Combine(folder, "auth.json"))) return;
                     File.WriteAllBytes(Path.Combine(folder, "auth.json"), Fixture("alpha").Data);
                     Send(new { method = "account/login/completed", @params = new { success = true, loginId = "test" } });
-                    Send(new { id, result = new { authUrl = "https://auth.openai.com/example", loginId = "test" } });
+                    Send(new { id, result = new { authUrl = "https://auth.openai.com/example#" + Path.GetFileName(folder), loginId = "test" } });
                 }
                 else
                 {
                     if (!mode.Contains("cli_auth_credentials_store=\"ephemeral\"") || p?["refreshToken"] != null ||
                         p?["chatgptAccountId"].Text() != "shared" || File.Exists(Path.Combine(folder, "auth.json"))) return;
                     expired = p["accessToken"].Text() == "fake-expired";
+                    var access = p["accessToken"].Text();
+                    if (access is "fake-403" or "fake-429")
+                    {
+                        Send(new { id, error = new { message = "HTTP " + access[5..] } });
+                        break;
+                    }
                     Send(new { id, result = new { type = "chatgptAuthTokens" } });
                 }
                 break;

@@ -17,6 +17,7 @@ internal sealed partial class Dashboard : Window
     private readonly bool preview;
     private readonly Dictionary<string, Usage> limits = [];
     private readonly Dictionary<string, string> limitIssues = [];
+    private readonly HashSet<string> needsLogin = [];
     private readonly LimitCache limitCache = new(Paths.Root);
     private ScrollViewer? scroll;
     private Grid? page;
@@ -28,7 +29,7 @@ internal sealed partial class Dashboard : Window
     private bool pendingRefresh;
     private CancellationTokenSource? operation;
     private string message = "";
-    private bool login, closeAfterLogin, exportingHistory;
+    private bool login, profileOperation, closeAfterOperation, exportingHistory;
 
     internal Dashboard(bool preview)
     {
@@ -65,6 +66,12 @@ internal sealed partial class Dashboard : Window
         var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
         expiry.Tick += (_, _) =>
         {
+            if (OperatingSystem.IsWindows() && timer.IsEnabled && operation == null &&
+                lastAuth != null && store.AuthModified != lastAuth)
+            {
+                Refresh();
+                return;
+            }
             var now = DateTimeOffset.UtcNow;
             bool changed = false;
             foreach (var (id, value) in limits.ToArray())
@@ -87,8 +94,14 @@ internal sealed partial class Dashboard : Window
             if (switching) { e.Cancel = true; return; }
             timer.Stop();
             fade?.Stop();
-            operation?.Cancel();
-            if (login) { closeAfterLogin = true; e.Cancel = true; }
+            if (profileOperation && operation != null)
+            {
+                // Allow background profile reads to dispose their private workspaces before shutdown.
+                closeAfterOperation = true;
+                e.Cancel = true;
+                operation.Cancel();
+            }
+            else operation?.Cancel();
         };
     }
 
@@ -136,11 +149,7 @@ internal sealed partial class Dashboard : Window
         save.Height = 35;
         save.Width = 142;
         tools.Children.Add(save);
-        var add = ActionButton("Добавить", () => Run("Вход в браузере…", async token =>
-        {
-            await runtime.Check();
-            store.Import(await runtime.Login(token));
-        }, isLogin: true), true);
+        var add = ActionButton("Добавить", () => BrowserLogin(), true);
         add.Width = 114;
         add.Height = 35;
         add.Padding = new Thickness(9, 0, 4, 0);
@@ -212,16 +221,27 @@ internal sealed partial class Dashboard : Window
         if (current) actions.Children.Add(Text("✓  Активен", 12, true));
         else
         {
-            var select = ActionButton("Выбрать", () => Confirm(p, false));
+            var reauth = needsLogin.Contains(p.Id);
+            var select = reauth ? ActionButton("Войти", () => BrowserLogin(p))
+                                : ActionButton("Выбрать", () => Confirm(p, false));
+            if (reauth) ToolTip.SetTip(select, limitIssues.GetValueOrDefault(p.Id));
             select.Width = 91;
             select.Height = 31;
             select.FontSize = 12;
-            select.IsEnabled = !readOnly;
+            select.IsEnabled = reauth || !readOnly;
             actions.Children.Add(select);
-            var remove = ActionButton("⋯", () => Confirm(p, true));
-            remove.Width = 22; remove.Padding = new Thickness(0); remove.Background = Brushes.Transparent; remove.BorderThickness = new Thickness(0);
-            ToolTip.SetTip(remove, "Удалить сохранённый вход");
-            actions.Children.Add(remove);
+        }
+        if (OperatingSystem.IsWindows() || !current)
+        {
+            var more = ActionButton("⋯", () =>
+            {
+                if (OperatingSystem.IsWindows()) BrowserLogin(p, settings: true);
+                else Confirm(p, true);
+            });
+            more.Width = 22; more.Padding = new Thickness(0); more.Background = Brushes.Transparent; more.BorderThickness = new Thickness(0);
+            ToolTip.SetTip(more, OperatingSystem.IsWindows() ? current ? "Браузер для входа" :
+                "Браузер для входа и удаление аккаунта" : "Удалить сохранённый вход");
+            actions.Children.Add(more);
         }
         actions.IsEnabled = operation == null;
         var slot = new Border
@@ -375,7 +395,12 @@ internal sealed partial class Dashboard : Window
         var result = "Вход переключён. Можно открыть Codex.";
         Run(remove ? "Удаляю вход…" : "Проверяю аккаунт…", async _ =>
         {
-            if (remove) { store.Remove(p.Id); return; }
+            if (remove)
+            {
+                store.Remove(p.Id);
+                if (OperatingSystem.IsWindows()) browserPreferences.Save(p.Id, null);
+                return;
+            }
             await runtime.Check();
             if (OperatingSystem.IsWindows())
             {
@@ -409,6 +434,7 @@ internal sealed partial class Dashboard : Window
         if (preview) { message = "Демонстрация. Рабочие сессии не используются."; RenderPage(); return; }
         using var cts = new CancellationTokenSource();
         operation = cts;
+        profileOperation = true;
         switching = isSwitch;
         login = isLogin;
         message = status;
@@ -419,7 +445,7 @@ internal sealed partial class Dashboard : Window
             login = switching = false;
             pendingRefresh = false;
             lastAuth = store.AuthModified;
-            var state = await Task.Run(store.Snapshot);
+            var state = await Task.Run(store.RefreshSnapshot);
             readOnly = false;
             active = state.Active?.Profile;
             unsupported = state.Unsupported;
@@ -429,6 +455,7 @@ internal sealed partial class Dashboard : Window
             foreach (var id in sessions.Select(s => s.Profile.Id))
                 if (!limits.ContainsKey(id)) limits[id] = limitCache.Update(id, null, null, DateTimeOffset.UtcNow);
             limitIssues.Clear();
+            needsLogin.Clear();
             message = "Обновляю лимиты…";
             RenderPage();
             string? warning = null;
@@ -472,6 +499,7 @@ internal sealed partial class Dashboard : Window
                     }
                     catch (Exception error) when (!cts.IsCancellationRequested)
                     {
+                        if (error is LoginRequired) needsLogin.Add(id);
                         limitIssues[id] = error switch
                         {
                             PrismException known => known.Message,
@@ -496,9 +524,9 @@ internal sealed partial class Dashboard : Window
         catch (Exception) { message = "Ошибка операции. Проверьте Codex и доступ к локальным файлам."; }
         finally
         {
-            login = switching = false;
+            login = switching = profileOperation = false;
             operation = null;
-            if (closeAfterLogin) Close();
+            if (closeAfterOperation) Close();
             else if (pendingRefresh && timer.IsEnabled && !cts.IsCancellationRequested)
             {
                 pendingRefresh = false;
